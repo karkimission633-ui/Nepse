@@ -1,0 +1,38 @@
+# Architecture & Design Decisions
+
+## Phase 1 Decisions
+
+### 1. Username-to-email mapping
+- **Decision:** Map `username` → `${username}@nepsesim.local` internally for Supabase Auth
+- **Reason:** Supabase Auth requires an email. Users type a short ID; the fake email is never shown in the UI.
+- **Date:** 2026-10-16
+
+### 2. Role storage
+- **Decision:** Role (`user` | `admin`) stored in `profiles` table, not in JWT claims or Supabase user metadata
+- **Reason:** Prevents client-side tampering. Role checked server-side on every admin request. RLS uses `is_admin()` SQL function.
+- **Date:** 2026-10-16
+
+### 3. Admin route hiding
+- **Decision:** `/admin/*` returns 404 (not 403) for non-admin users
+- **Reason:** Avoids advertising the existence of the admin panel to regular users.
+- **Date:** 2026-10-16
+
+### 4. Service-role key isolation
+- **Decision:** `SUPABASE_SERVICE_ROLE_KEY` never has `NEXT_PUBLIC_` prefix, only imported in server-side files (`lib/supabase/admin.ts`, scripts)
+- **Reason:** Prevents the key from reaching the browser. Key bypasses all RLS.
+- **Date:** 2026-10-16
+
+### 5. must_change_password flow
+- **Decision:** Admin-created users have `must_change_password = true`. Middleware forces them to `/change-password`. After changing, a server route clears the flag using service-role.
+- **Reason:** Users can't update their own profile row (RLS blocks it), so the flag must be cleared server-side.
+- **Date:** 2026-10-16
+
+### 6. Money representation
+- **Decision:** `numeric` type in PostgreSQL for all monetary values. No floating point.
+- **Reason:** Avoids rounding errors in fee calculations and balance tracking.
+- **Date:** 2026-10-16
+
+### 7. Disable user = ban in Auth + profiles flag
+- **Decision:** Disabling a user sets `profiles.is_active = false` AND bans them in Supabase Auth (long ban duration). Enabling reverses both.
+- **Reason:** Double protection: middleware checks the profile flag, and Supabase Auth itself rejects sign-in attempts.
+- **Date:** 2026-10-16
