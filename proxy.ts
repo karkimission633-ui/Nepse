@@ -1,7 +1,7 @@
 import { createServerClient } from "@supabase/ssr";
 import { NextResponse, type NextRequest } from "next/server";
 
-export async function middleware(request: NextRequest) {
+export async function proxy(request: NextRequest) {
   let supabaseResponse = NextResponse.next({
     request,
   });
@@ -37,7 +37,7 @@ export async function middleware(request: NextRequest) {
   const pathname = request.nextUrl.pathname;
 
   // Public paths that don't need auth
-  const isPublicPath = pathname === "/login" || pathname === "/change-password";
+  const isPublicPath = pathname === "/login";
 
   // ── Unauthenticated user ──
   if (!user && !isPublicPath) {
@@ -69,7 +69,8 @@ export async function middleware(request: NextRequest) {
     if (
       profile?.must_change_password &&
       pathname !== "/change-password" &&
-      pathname !== "/login"
+      pathname !== "/login" &&
+      !pathname.startsWith("/api/")
     ) {
       const url = request.nextUrl.clone();
       url.pathname = "/change-password";

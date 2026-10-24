@@ -1,10 +1,12 @@
 import { createClient } from "@/lib/supabase/server";
 import { redirect } from "next/navigation";
+import { connection } from "next/server";
 import AdminUsersClient from "./admin-users-client";
 
-export const dynamic = "force-dynamic";
+export const instant = false;
 
 export default async function AdminPage() {
+  await connection();
   const supabase = await createClient();
 
   const {

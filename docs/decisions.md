@@ -36,3 +36,19 @@
 - **Decision:** Disabling a user sets `profiles.is_active = false` AND bans them in Supabase Auth (long ban duration). Enabling reverses both.
 - **Reason:** Double protection: middleware checks the profile flag, and Supabase Auth itself rejects sign-in attempts.
 - **Date:** 2026-10-16
+
+### 8. audit_log.target_user_id ON DELETE SET NULL
+- **Decision:** Changed `audit_log.target_user_id` FK from default NO ACTION to ON DELETE SET NULL via migration 002. `admin_id` remains NOT NULL / NO ACTION.
+- **Reason:** Prepares for user deletion in phase 6. Without this fix, any cascade delete of a user who appears in audit log entries would fail with a FK violation. SET NULL preserves the audit row (the deleted username is recorded in `details` jsonb).
+- **Date:** 2026-10-23
+
+### 9. API routes excluded from must_change_password redirect
+- **Decision:** Middleware does not redirect `/api/*` paths when `must_change_password` is true.
+- **Reason:** The change-password page POSTs to `/api/clear-password-flag` to clear the flag. Without this exclusion, the POST itself gets redirected, making the flow impossible to complete.
+- **Date:** 2026-10-23
+
+### 10. /change-password requires authentication
+- **Decision:** Removed `/change-password` from middleware's public paths. Only authenticated users can reach it.
+- **Reason:** The page calls `supabase.auth.updateUser()` which requires a session. Unauthenticated access would show a form that can't work. Authenticated users with `must_change_password=true` still reach it via the middleware redirect.
+- **Date:** 2026-10-23
+

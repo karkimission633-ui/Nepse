@@ -11,7 +11,6 @@
  *   ADMIN_PASSWORD
  */
 
-import "dotenv/config";
 import { createClient } from "@supabase/supabase-js";
 
 async function seedAdmin() {
@@ -51,70 +50,114 @@ async function seedAdmin() {
     auth: { autoRefreshToken: false, persistSession: false },
   });
 
+  // ── Pre-flight: verify tables exist ──
+  const requiredTables = ["profiles", "accounts"] as const;
+  for (const table of requiredTables) {
+    const { error } = await supabase.from(table).select("*").limit(0);
+    if (error) {
+      console.error(
+        `❌ Table "${table}" is not accessible (${error.message}).`
+      );
+      console.error(
+        "   Run the SQL migrations in Supabase first (001_initial_schema.sql, then 002_audit_log_fk_fix.sql)."
+      );
+      process.exit(1);
+    }
+  }
+  console.log("✓ Required tables exist.");
+
   const email = `${adminUsername}@nepsesim.local`;
 
-  console.log(`\n🔧 Creating admin user: ${adminUsername}`);
+  console.log(`\n🔧 Seeding admin user: ${adminUsername}`);
   console.log(`   Email (internal): ${email}`);
 
-  // Check if admin already exists
+  // ── Check if auth user already exists ──
+  const { data: listData } = await supabase.auth.admin.listUsers();
+  const existingAuth = listData?.users?.find((u) => u.email === email);
+
+  let userId: string;
+
+  if (existingAuth) {
+    userId = existingAuth.id;
+    console.log(`   Auth user already exists: ${userId}`);
+  } else {
+    // Create auth user
+    const { data: authData, error: authError } =
+      await supabase.auth.admin.createUser({
+        email,
+        password: adminPassword!,
+        email_confirm: true,
+      });
+
+    if (authError || !authData.user) {
+      console.error("❌ Failed to create auth user:", authError?.message);
+      process.exit(1);
+    }
+
+    userId = authData.user.id;
+    console.log(`   Auth user created: ${userId}`);
+  }
+
+  // ── Ensure profile row exists ──
   const { data: existingProfile } = await supabase
     .from("profiles")
     .select("id")
-    .eq("username", adminUsername!)
+    .eq("id", userId)
     .single();
 
   if (existingProfile) {
-    console.log("⚠️  Admin user already exists. Skipping.");
-    process.exit(0);
-  }
-
-  // Create auth user
-  const { data: authData, error: authError } =
-    await supabase.auth.admin.createUser({
-      email,
-      password: adminPassword!,
-      email_confirm: true,
+    console.log("   Profile row already exists.");
+  } else {
+    const { error: profileError } = await supabase.from("profiles").insert({
+      id: userId,
+      username: adminUsername!,
+      display_name: "Admin",
+      role: "admin",
+      is_active: true,
+      must_change_password: false,
     });
 
-  if (authError || !authData.user) {
-    console.error("❌ Failed to create auth user:", authError?.message);
-    process.exit(1);
+    if (profileError) {
+      console.error("❌ Failed to create profile:", profileError.message);
+      // Rollback: delete the auth user we just created (only if we created it)
+      if (!existingAuth) {
+        console.error("   Rolling back auth user...");
+        await supabase.auth.admin.deleteUser(userId);
+      }
+      process.exit(1);
+    }
+    console.log("   Profile row created.");
   }
 
-  const userId = authData.user.id;
-  console.log(`   Auth user created: ${userId}`);
+  // ── Ensure account row exists ──
+  const { data: existingAccount } = await supabase
+    .from("accounts")
+    .select("user_id")
+    .eq("user_id", userId)
+    .single();
 
-  // Insert profile
-  const { error: profileError } = await supabase.from("profiles").insert({
-    id: userId,
-    username: adminUsername!,
-    display_name: "Admin",
-    role: "admin",
-    is_active: true,
-    must_change_password: false,
-  });
+  if (existingAccount) {
+    console.log("   Account row already exists.");
+  } else {
+    const { error: accountError } = await supabase.from("accounts").insert({
+      user_id: userId,
+      cash: 50000,
+      starting_cash: 50000,
+    });
 
-  if (profileError) {
-    console.error("❌ Failed to create profile:", profileError.message);
-    // Rollback
-    await supabase.auth.admin.deleteUser(userId);
-    process.exit(1);
+    if (accountError) {
+      console.error("❌ Failed to create account:", accountError.message);
+      // Rollback: delete auth user + profile if we created them
+      if (!existingAuth) {
+        console.error("   Rolling back auth user...");
+        await supabase.auth.admin.deleteUser(userId);
+      }
+      process.exit(1);
+    }
+    console.log("   Account row created.");
   }
 
-  // Insert account (admin gets default balance too)
-  const { error: accountError } = await supabase.from("accounts").insert({
-    user_id: userId,
-    cash: 50000,
-    starting_cash: 50000,
-  });
-
-  if (accountError) {
-    console.error("❌ Failed to create account:", accountError.message);
-    await supabase.auth.admin.deleteUser(userId);
-    process.exit(1);
-  }
-
-  console.log(`\n✅ Admin user "${adminUsername}" created successfully.`);
+  console.log(`\n✅ Admin user "${adminUsername}" is ready.`);
   console.log(
     "   You can now log in at /login with your ADMIN_USERNAME and ADMIN_PASSWORD."
   );

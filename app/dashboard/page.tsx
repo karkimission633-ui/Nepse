@@ -1,10 +1,12 @@
 import { createClient } from "@/lib/supabase/server";
 import { redirect } from "next/navigation";
+import { connection } from "next/server";
 import DashboardClient from "./dashboard-client";
 
-export const dynamic = "force-dynamic";
+export const instant = false;
 
 export default async function DashboardPage() {
+  await connection();
   const supabase = await createClient();
 
   const {

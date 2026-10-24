@@ -1,19 +1,27 @@
 "use client";
 
-import { useState } from "react";
+import { useState, useRef, useEffect } from "react";
 import { createClient } from "@/lib/supabase/client";
-import { useRouter } from "next/navigation";
 
 export default function ChangePasswordPage() {
   const [newPassword, setNewPassword] = useState("");
   const [confirmPassword, setConfirmPassword] = useState("");
   const [error, setError] = useState("");
   const [loading, setLoading] = useState(false);
-  const router = useRouter();
+  const [slow, setSlow] = useState(false);
+  const slowTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  // Clean up the slow-warning timer on unmount
+  useEffect(() => {
+    return () => {
+      if (slowTimer.current) clearTimeout(slowTimer.current);
+    };
+  }, []);
 
   async function handleChangePassword(e: React.FormEvent) {
     e.preventDefault();
     setError("");
+    setSlow(false);
     setLoading(true);
 
     if (newPassword.length < 8) {
@@ -28,32 +36,42 @@ export default function ChangePasswordPage() {
       return;
     }
 
-    const supabase = createClient();
+    // Show a warning if the whole flow takes longer than 15 s
+    slowTimer.current = setTimeout(() => setSlow(true), 15_000);
 
-    // Update the password
-    const { error: updateError } = await supabase.auth.updateUser({
-      password: newPassword,
-    });
+    try {
+      const supabase = createClient();
 
-    if (updateError) {
-      setError(updateError.message);
+      // Update the password
+      const { error: updateError } = await supabase.auth.updateUser({
+        password: newPassword,
+      });
+
+      if (updateError) {
+        setError(updateError.message);
+        return;
+      }
+
+      // Clear must_change_password flag via server route
+      const res = await fetch("/api/clear-password-flag", {
+        method: "POST",
+      });
+
+      if (!res.ok) {
+        setError(
+          "Password updated but failed to clear flag. Try logging in again."
+        );
+        return;
+      }
+
+      // Full page load so the proxy sees the fresh session + cleared flag
+      window.location.assign("/dashboard");
+    } catch {
+      setError("Something went wrong. Please try again.");
+    } finally {
+      if (slowTimer.current) clearTimeout(slowTimer.current);
       setLoading(false);
-      return;
     }
-
-    // Clear must_change_password flag via server action
-    const res = await fetch("/api/clear-password-flag", {
-      method: "POST",
-    });
-
-    if (!res.ok) {
-      setError("Password updated but failed to clear flag. Try logging in again.");
-      setLoading(false);
-      return;
-    }
-
-    router.push("/dashboard");
-    router.refresh();
   }
 
   return (
@@ -70,6 +88,12 @@ export default function ChangePasswordPage() {
           {error && (
             <div className="mb-4 p-3 bg-red-50 border border-red-200 rounded text-red-700 text-sm">
               {error}
+            </div>
+          )}
+
+          {slow && (
+            <div className="mb-4 p-3 bg-yellow-50 border border-yellow-200 rounded text-yellow-700 text-sm">
+              Taking longer than expected. Try refreshing the page.
             </div>
           )}
 
