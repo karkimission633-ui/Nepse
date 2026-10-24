@@ -9,7 +9,8 @@
     "lint": "eslint",
     "typecheck": "tsc --noEmit",
     "seed-admin": "npx tsx --env-file=.env.local scripts/seed-admin.ts",
-    "check-db": "npx tsx --env-file=.env.local scripts/check-db.ts"
+    "check-db": "npx tsx --env-file=.env.local scripts/check-db.ts",
+    "test-rls": "npx tsx --env-file=.env.local scripts/test-rls.ts"
   },
   "dependencies": {
     "@supabase/ssr": "^0.12.7",
