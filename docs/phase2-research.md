@@ -92,9 +92,9 @@ Values for the three sample symbols (as returned):
 
 Findings:
 
-1. **History depth:** earliest verified full snapshot **2025-11-05** (312 rows). Dates before ~mid-2025 return HTTP 500, not an empty list, so the failure is explicit in the HTTP status even though the library swallows it and returns `[]`.
+1. **History depth: unknown.** The furthest-back snapshot that answered was **2025-11-05** (312 rows), but the same date returned **HTTP 500 on 2026-11-06**, so **reachable depth is unknown and the source is unstable**. Dates before ~mid-2025 return HTTP 500, not an empty list, so the failure is explicit in the HTTP status even though the library swallows it and returns `[]`.
 2. **Repeatability:** the two 2026-09-29 calls returned 363 rows each, **363 common symbols, 0 only-in-one, and 0 field differences** across `openPrice, highPrice, lowPrice, closePrice, totalTradedQuantity, previousDayClosePrice, businessDate` for every symbol. Dated snapshots are stable.
-3. **NABIL 2026-09-29:** 2026-09-28 close = 567.0; 2026-09-29 `previousDayClosePrice` = **567.0**, open = **567.0**, close = 566.0. There is **no ex-date drop and no adjustment**: previous close is the **raw** prior close. The public claim that NABIL's reference price was adjusted 566 → 539.05 on 29 Sep 2026 is **not reflected in the data**; either the ex-date is different or that page is stale. Do not code a bonus event on 29 Sep from that page.
+3. **NABIL 2026-09-29:** 2026-09-28 close = 567.0; 2026-09-29 `previousDayClosePrice` = **567.0**, open = **567.0**, close = 566.0. There is **no ex-date drop and no adjustment**: previous close is the **raw** prior close. The public claim that NABIL's reference price was adjusted 566 → 539.05 is **not reflected in this pair**; the actual ex-date is **unverified**, so do not code a bonus event on 29 Sep from that page.
 4. **Previous-close chain (three symbols):** the only adjacent fetched pair is 2026-09-28 → 2026-09-29, where all three match exactly (NABIL 567.0 = 567.0, NLIC 736.0 = 736.0, SBL 457.7 = 457.7). The other sampled dates are not adjacent, so their chain could not be checked within the cap — **NOT VERIFIED** for the rest of the series.
 5. **Backfill estimate:** NEPSE trades Mon–Fri (the Sun–Thu week ended 20 Apr 2026; 2026-02-15 Sunday returned 0 rows). At ~220 sessions/year (260 weekdays minus the 40-entry 2026 holiday list), two years ≈ **440 sessions**. Each dated call costs 2 HTTP requests if `market-open` is not cached, 1 if it is (observed: 3 dated calls shared 1 market-open inside the 60 s cache). So two years ≈ 880 requests × 1.2 s ≈ **17.6 min** uncached, or 440 × 1.2 s ≈ **8.8 min** with a warm cache; the ~12-month window that actually works is ~264 requests ≈ **5.3 min** uncached. A resumable backfill must: keep a per-source watermark of the last confirmed `businessDate`; skip dates already loaded (idempotent upsert on symbol + date); never advance the watermark past a failed date; on HTTP 500 or 0 rows retry the next calendar trading day once, then record the date as a gap/failure rather than as "market closed"; and use the holiday endpoint, not empty responses, to skip non-trading days.
 
@@ -105,11 +105,11 @@ Cannot be done per-symbol without the broken series endpoint. Market-wide observ
 | Date | Weekday | Rows | Classification |
 |---|---|---|---|
 | 2026-10-14, 10-15 | Wed, Thu | 354, 349 | trading |
-| 2026-10-16 | Fri | 0 | **anomaly**: press says this was a session; holiday-list membership not confirmed |
+| 2026-10-16 | Fri | 0 | **anomaly**: this is a **Friday, which is a normal trading day** (2026-10-30 Friday = 348 rows, §8), so the emptiness is not the weekend rule. Press says 10-16 was a session, so it is either an uncatalogued holiday/closure or a genuine gap in the source. Holiday-list membership not confirmed |
 | 2026-10-17 | Sat | not probed | weekend |
 | 2026-10-18 to 10-23 | Sun–Fri | 0 each | Dashain closure (holiday calendar and press: market closed 17–23 Oct) |
 | 2026-10-26 onward | Mon | — | market reopened (press), 2026-11-03/04 snapshots have data |
-| 2026-02-15 | Sun | 0 | weekend (NEPSE now trades Mon–Fri; the Sun–Thu week ended 20 Apr 2026) |
+| 2026-02-15 | Sun | 0 | weekend — and 2026-11-01 (Sun, 0 rows) vs 2026-10-30 (Fri, 348 rows) reconfirms the weekend is **Sat + Sun**, i.e. the week trades **Mon–Fri** |
 
 **Can the source distinguish "no trading day" from "unavailable data"?** Only partly. There is a holiday endpoint (`/api/nots/holiday/list?year=2026`, 40 parsed dates including 2026-11-11, 11-12, 11-15) and a business-date field per row, so official holidays and weekends are identifiable. But `get_today_price(date=...)` returns an empty list for a holiday **and** for a genuinely missing/unavailable day, without raising, so a collector cannot rely on the return value alone. The safe rule: treat any empty result as a failure, never as "market closed".
 
@@ -125,7 +125,7 @@ Concretely: 2026-10-16 (Friday) returned 0 rows while press/Nepsense describe it
 - The API exposes **raw traded prices only**. There is no adjusted-close or split/bonus factor field anywhere in the row schema.
 - Raw chain is consistent: NABIL close 2026-11-03 = 552.0 → `previousDayClosePrice` on 2026-11-04 = 552.0, close = 550.0, and the public page shows the same -0.36%.
 - `get_dividends("NABIL")` works: **6 records**, each with an application type/status and a `companyNews` headline (e.g. "Declaration of Dividend-Nabil Bank [NABIL]").
-- Bubble check on the claimed event: public pages say NABIL's reference price was adjusted 566.00 → 539.05 after a 5% bonus on 2026-09-29. The snapshots show 2026-09-28 close **567.0** → 2026-09-29 previous close **567.0**, open **567.0**, close 566.0: **no drop, no adjustment**. So the series is raw, and that 29 Sep claim is not supported by the data (wrong date or stale page). **Whether history is ever restated after a corporate action remains NOT VERIFIED.**
+- Bubble check on the claimed event: public pages say NABIL's reference price was adjusted 566.00 → 539.05 after a 5% bonus on 2026-09-29. The snapshots show 2026-09-28 close **567.0** → 2026-09-29 previous close **567.0**, open **567.0**, close 566.0: **no drop, no adjustment** for that pair. Raw-not-adjusted is therefore **proven only for 2026-09-28 → 2026-09-29**; the claimed ex-date is **unverified** and **whether history is ever restated after a corporate action remains NOT VERIFIED.**
 
 ### f) Delisted / merged companies
 
@@ -152,7 +152,7 @@ Concretely: 2026-10-16 (Friday) returned 0 rows while press/Nepsense describe it
 
 Limits (all evidenced above):
 
-1. **Symbol-level history endpoint is dead** (`graphdata` HTTP 500 on 6 calls / 5 symbols), but dated market snapshots work back to **2025-11-05** and fail with HTTP 500 before ~mid-2025. History must be rebuilt one calendar trading day at a time: a one-year backfill is feasible (~264 requests, ~5 min at 1.2 s/request); a two-year backfill is not possible from this source.
+1. **Symbol-level history endpoint is dead** (`graphdata` HTTP 500 on 6 calls / 5 symbols). Dated market snapshots still work, but as of the 2026-11-06 probe (§8) the oldest date that returned data was **2026-09-28** (357 rows); **2025-11-05 returned HTTP 500**, having returned 312 rows the previous day, and 2024-11-04 also returned HTTP 500. So the reachable window is shorter than the earlier "one year" reading, and a two-year backfill is **not available in current evidence** rather than merely expensive. A rolling ~365-day retention window explains both observations (2025-11-05 was exactly 365 days back on 2026-11-05 and 366 days back the next day), but that hypothesis is **NOT VERIFIED** — it needs a boundary probe, which the cap did not allow.
 2. **Unofficial, reverse-engineered API.** Anonymous token + bundled WASM + spoofed UA + reverse-engineered WAF payload IDs. NEPSE permission is still not obtained (see `docs/HANDOFF.md`). It can break without notice, as `graphdata` already has.
 3. **TLS verification is disabled inside the package** (sync and async). Inheriting that would make every request MITM-able. If the package is used, it must be confined to one client module with verification re-enabled (decision 11).
 4. **Silent failure mode.** `get_today_price` catches everything and returns `[]`; an empty list is indistinguishable from a holiday. The adapter must validate row count and `businessDate`, and treat short/empty responses as errors.
@@ -196,9 +196,9 @@ Context: Friday 2026-11-06, NEPSE closed, expected latest session 2026-11-05. Re
 | 5 | `GET /api/nots/nepse-data/market-open` | payload id for call 6 |
 | 6 | `POST /api/nots/nepse-data/today-price?businessDate=2026-11-05` | dated snapshot |
 
-**Market status:** `{"isOpen": "Pre Open CLOSE", "asOf": "2026-11-06T10:45:00", "id": 80}`. Closed, dated 2026-11-06 — consistent with a non-trading Friday. Note this is a status string, not a trading calendar: it says nothing about whether 2026-11-05 has final data.
+**Market status:** `{"isOpen": "Pre Open CLOSE", "asOf": "2026-11-06T10:45:00", "id": 80}`. Closed, dated 2026-11-06. **Correction (see §8): Friday is a normal trading day** — 2026-10-30 (Friday) returned 348 rows — so this closure is a holiday/one-off, or simply the undated feed having nothing yet, **not** the weekend rule. This is a status string, not a trading calendar: it says nothing about whether 2026-11-05 has final data.
 
-**Call 4, `get_today_price()` with no date: 0 rows.** No `businessDate`, no `closePrice`, no `lastUpdatedTime` — there is nothing to inspect. This is the same silent-empty behaviour as the holiday case: on a closed day the undated call does not fall back to the last session, it returns `[]`. **The undated call must never be used as "the latest session".**
+**Call 4, `get_today_price()` with no date: 0 rows.** No `businessDate`, no `closePrice`, no `lastUpdatedTime` — there is nothing to inspect. The check ran at **10:45 Nepal time, before the session opened** (`isOpen: "Pre Open CLOSE"`), so it does **not** show that undated calls fail after close. **Dated calls with an explicit `businessDate` remain the design rule**; the undated call was never shown to return the previous session's data.
 
 **Call 6, `get_today_price(date="2026-11-05")`: 349 rows, all `businessDate = 2026-11-05`, 0 null `closePrice`.** So 2026-11-05 is final and complete at close level: **no real gaps and no untraded-symbol nulls** (there were no null closes to split into zero-volume vs real-gap buckets). Row count 349 vs 358 on 2026-11-04 and 354/349 on 2026-10-14/15 — in the normal band.
 
@@ -226,6 +226,57 @@ Context: Friday 2026-11-06, NEPSE closed, expected latest session 2026-11-05. Re
 
 Bonus spot check while reading the same table: NLIC 741.00 / 747.80 / 728.50 / 739.00, vol 15,040, prev 742.90 — also matches the API. Volumes could not be compared against the API (see above), only read from the page.
 
-**Conclusion:** 2026-11-05 is a final, fully-populated session and 2026-11-06 is closed. Two things to carry forward: (a) the undated `get_today_price()` returns `[]` after close, so any forward collector must request an explicit `businessDate` and assert it, and (b) the volume field is `totalTradedQuantity` — re-read it with 2 requests before trusting any volume.
+**Conclusion:** 2026-11-05 is a final, fully-populated session. Two things to carry forward: (a) this check ran at 10:45 before the open, so it says nothing about undated calls after close; any forward collector must still request an explicit `businessDate` and assert it, and (b) the volume field is `totalTradedQuantity` — re-read it with 2 requests before trusting any volume.
 
 Request accounting: **+6** (52 → 58). No bulk download; responses went to stdout and this document only.
+
+## 8. 2026-11-06 history-depth, trading-day and volume probe (cap 16)
+
+Read-only `collector/history_probe.py`, `requests.Session.request` instrumented and logging HTTP status, cache off, 1.2 s apart. **15/16 requests used; no empty date was retried.** Seven dated calls in this order, each 2 requests (`market-open` + `today-price`), plus 1 auth.
+
+All three sample symbols, volume read from **`totalTradedQuantity`**:
+
+| Date | Weekday | Rows | businessDate | NABIL O/H/L/C · V · prev | NLIC O/H/L/C · V · prev | SBL O/H/L/C · V · prev |
+|---|---|---|---|---|---|---|
+| 2026-11-01 | Sun | **0** (HTTP 200, empty) | — | — | — | — |
+| 2026-10-30 | Fri | 348 | 2026-10-30 | 555.0/557.0/545.0/549.2 · 111,104 · 552.0 | 752.0/753.0/746.0/751.0 · 29,197 · 752.0 | 453.0/456.7/445.0/450.2 · 201,233 · 454.8 |
+| 2026-09-28 | Mon | 357 | 2026-09-28 | 569.0/570.4/567.0/567.0 · 71,637 · 569.0 | 745.0/745.0/735.0/736.0 · 26,915 · 745.0 | 457.0/460.0/457.0/457.7 · 270,212 · 456.8 |
+| 2026-09-29 | Tue | 363 | 2026-09-29 | 567.0/568.0/563.0/566.0 · 124,425 · 567.0 | 736.0/736.0/730.1/735.0 · 20,401 · 736.0 | 457.0/457.8/454.3/457.4 · 363,670 · 457.7 |
+| 2026-09-29 (again) | Tue | 363 | 2026-09-29 | same six values | same six values | same six values |
+| 2025-11-05 | Wed | **0** (**HTTP 500**) | — | — | — | — |
+| 2024-11-04 | Mon | **0** (**HTTP 500**) | — | — | — | — |
+
+Every non-empty date had **0 null `closePrice`** and non-null `totalTradedQuantity`. There were no zero-volume rows to separate, so "untraded symbol" nulls did not occur in these sessions. Empty dates are reported as empty only — **none of them is called a holiday**.
+
+**1. Trading days — the "Sun–Thu" premise is wrong, and so is the previous addendum's "non-trading Friday".** Sunday 2026-11-01 returned **0 rows**; Friday 2026-10-30 returned **348 rows**. Friday is a normal session and Sunday is not. The evidence supports **Mon–Fri trading with Saturday and Sunday as the weekend**, exempting declared holidays. Fridays can still be closed — 2026-10-16 returned 0 rows although press calls it a session, and 2026-11-06 (also Friday) had no undated data at 10:45 — so **day-of-week alone never proves a session; the holiday calendar and a row-count/businessDate assertion are still required.** The older note that "the Sun–Thu week ended 20 Apr 2026" is about a historical schedule change and remains NOT VERIFIED.
+
+**2. History depth.** The earliest date that returned full data in this probe is **2026-09-28** (357 rows). The previously claimed **2025-11-05 returned 312 rows on 11-05 then HTTP 500 on 11-06**; 2024-11-04 also 500. **Reachable depth is therefore unknown and the source unstable** — 2026-09-28 → 2026-11-05 is merely the range that answered in this probe, not a proven window. A rolling ~365-day retention window fits the observations but is a hypothesis, **NOT VERIFIED**, and one request could not settle it without breaking the cap.
+
+**3. Repeatability: exact.** Two 2026-09-29 calls: 363 vs 363 rows, 363 common symbols, 0 only-in-first, 0 only-in-second, **0 field differences across `openPrice, highPrice, lowPrice, closePrice, totalTradedQuantity, previousDayClosePrice, businessDate` for all 363 symbols**. This is now the second independent 0-diff repeat on this date and the first that includes volume.
+
+**4. NABIL bonus — previous close is RAW, proven only for 2026-09-28 → 2026-09-29.** 09-28 close **567.0** → 09-29 `previousDayClosePrice` **567.0** and open **567.0**; 09-29 close 566.0 (−0.18%). An adjusted (ex-bonus) reference would have been ~5% lower (the public claim is 566 → 539.05); this pair shows no such drop, so **no adjustment is applied here**. The **ex-date is unverified**, and whether history is ever restated later remains NOT VERIFIED.
+
+**5. Previous-close chain.** The only fetched adjacent pair is 2026-09-28 → 2026-09-29, where `previousDayClosePrice` equals the prior close exactly for all three: NABIL 567.0 = 567.0, NLIC 736.0 = 736.0, SBL 457.7 = 457.7. **EQUAL, 3/3.** No other pair is testable: 2026-10-30 (the day before 2026-11-01) returned 0 rows, and the 2025/2024 dates returned 500.
+
+**6. Public cross-check of 2026-11-01 — NOT VERIFIED.** The API returned 0 rows for that date, so there are no API values to compare. ShareSansar's price page ignores a `?date=` parameter and always serves its latest session (`As of : 2026-11-05`), so no 2026-11-01 NABIL close/volume was reachable. Note the page's own silence is consistent with Sunday being a non-session, but that is inference, not a verified value.
+
+**7. Backfill estimate (2 years), and the 0-row rule.**
+
+- Sessions: ~252 weekdays/year minus ~40 holidays ≈ **212 sessions/year → ~424 for two years**.
+- **2 requests/session** (market-open + today-price, cache off): **848 requests**; 848 × 1.2 s ≈ **1,018 s ≈ 17 min**.
+- With the library's 60 s `market-open` cache (calls are 1.2 s apart, so the status is fetched roughly once per 50 sessions): ~424 + ~9 ≈ **433 requests ≈ 8.7 min**.
+- **But the window is not there:** 2024-11-04 returns HTTP 500, so a two-year backfill cannot be fetched at all today. The arithmetic only applies to whatever window the source actually serves.
+- **Resumable backfill on a 0-row day:** distinguish **HTTP 500** (an error) from **HTTP 200 with `content: []`** (holiday, or data not yet published) — the library hides this by returning `[]` for both and only printing, so the fetch stage must record the status itself. Never advance the per-source `businessDate` watermark past an empty/failed day; never record the day as "market closed"; write a gap record (`date, http_status, row_count, fetched_at`) instead; retry once on a later run, then mark the date failed for review; use the holiday endpoint plus the Sat/Sun weekend to skip expected non-sessions while still treating a 200-empty weekday as suspicious; and assert row count, `businessDate` and non-null `totalTradedQuantity` before load.
+
+Request accounting: **+15** (58 → 73). No bulk download; output went to stdout and this document.
+
+### Refreshed NOT VERIFIED list
+
+- Exact reachable depth (unknown; the source is unstable — 2025-11-05 returned 312 rows on 11-05, then HTTP 500 on 11-06) and whether the ~365-day rolling-window explanation is right (needs a boundary probe; that date could also have failed transiently — no retry was allowed).
+- Whether the 2025-11-05 HTTP 500 is permanent pruning or a temporary fault.
+- 2026-10-16: uncatalogued holiday/closure vs genuine missing data (it is a Friday, so not the weekend).
+- Whether NEPSE ever restates history after a corporate action (only 2026-09-29 is proven raw).
+- NABIL close/volume for 2026-11-01 against a public page (no date-addressable page reachable; API had 0 rows).
+- The historical Sun–Thu → Mon–Fri schedule change before 2026 (only the current Mon–Fri behaviour is observed).
+- Whether TLS verification can be re-enabled against `www.nepalstock.com.np` (unchanged).
+- Volume for every other symbol/date pair not fetched here; only 3 symbols × 5 sessions were read.

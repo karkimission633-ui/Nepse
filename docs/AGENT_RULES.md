@@ -12,6 +12,7 @@ Next.js 16 (App Router, TypeScript, Tailwind, `proxy.ts` not middleware), Supaba
 - End-of-day data only. Orders placed today fill on the next trading day's data.
 - Engine takes `as_of_date` as a parameter and never reads "today"; replay-ready via optional `session_id` later.
 - All fee/tax/limit values live in `app_config`, are UNVERIFIED, and must never be called official.
+- Trading week is Mon-Fri; a weekday can still be a holiday.
 
 ## Build order (v1 = phases 1 to 6)
 1 Schema/auth/admin shell: DONE. 2 Data collector (research gate first). 3 Market pages. 4 Trading engine. 5 Portfolio, ledger, cost breakdown. 6 Trade journal + review. 7 Admin extras. 8 Polish.
