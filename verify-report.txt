@@ -1,0 +1,17 @@
+PASS  lint
+PASS  typecheck
+PASS  build
+SKIPPED (--skip-build)
+PASS  secret-scan
+
+git status --short:
+M docs/decisions.md
+ M package.json
+?? collector/
+?? docs/AGENT_RULES.md
+?? docs/HANDOFF.md
+?? docs/REVIEW_REPORT_TEMPLATE.md
+?? docs/phase2-research.md
+?? scripts/verify.mjs
+?? supabase/migrations/003_collector.sql
+?? verify-report.txt

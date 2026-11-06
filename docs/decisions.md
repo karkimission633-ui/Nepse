@@ -52,3 +52,13 @@
 - **Reason:** The page calls `supabase.auth.updateUser()` which requires a session. Unauthenticated access would show a form that can't work. Authenticated users with `must_change_password=true` still reach it via the middleware redirect.
 - **Date:** 2026-10-23
 
+### 11. TLS verification workaround scoped to one collector client
+- **Decision:** `nepse-data-api` disables TLS verification for every request it makes (`market.py:148` and `security.py:94` set `session.verify = False`, plus `TCPConnector(ssl=False)` in all async methods). We do not inherit that as a project-wide setting. If the library is used, it is imported in exactly one module (`collector/nepse_client.py`) and nowhere else; that module must either re-enable verification on its own `requests.Session` or, only if NEPSE's certificate chain cannot be validated, disable it for that one client instance, with a comment naming the host and no automatic redirects. No other Python or Node code may set `verify=False` / `NODE_TLS_REJECT_UNAUTHORIZED=0`.
+- **Reason:** Global certificate checking off turns every collector request into a MITM opportunity and hides the fact that we talk to a reverse-engineered endpoint. Confining it to one small module keeps the blast radius auditable and lets a future swap to an in-house client remove it in one place. Whether verification can be re-enabled against `www.nepalstock.com.np` is NOT VERIFIED.
+- **Date:** 2026-11-05
+
+### 12. Pin the collector library and split fetch from load
+- **Decision:** (a) `nepse-data-api` is pinned to an exact version (`nepse-data-api==1.0.0.4`), never a range or `latest`; any upgrade is a reviewed change with a re-run of the research probe. (b) The daily job runs as **two separate processes**: a **fetch stage with no secrets** that calls the library and writes the raw response to a JSON file (plus fetch metadata: requested date, returned `businessDate`, row count, HTTP outcome), and a **load stage that holds the Supabase service key** and only parses that JSON and writes to Supabase. The library is never imported or called in a process that has `SUPABASE_SERVICE_ROLE_KEY` in its environment.
+- **Reason:** The library is a 5-commit, single-author wrapper with TLS verification disabled and reverse-engineered endpoints — an upgrade or a compromised response could execute arbitrary code. Pinning makes the audited version the only one that can run. Splitting fetch and load means parser/library code never shares an address space with the key that bypasses RLS, and the JSON file becomes the audit boundary for exactly what the source returned.
+- **Date:** 2026-11-05
+
