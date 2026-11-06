@@ -182,3 +182,50 @@ If more than ~12 months of history is a hard requirement for phase 3, the superv
 | **Total** | **52** |
 
 Exceeded the ~30 target by 11: every `get_today_price` also fetches `market-open` for its payload id, and two exploratory calls failed (a hand-computed payload id gave 401; graphdata gave 500 and was retried with the company id). No bulk download was performed and no response was written anywhere except stdout/this document.
+
+## 7. 2026-11-06 addendum — latest-session check (cap 6)
+
+Context: Friday 2026-11-06, NEPSE closed, expected latest session 2026-11-05. Read-only probe `collector/latest_session_check.py`, `requests.Session.request` instrumented, no cache, 1.2 s apart. **6/6 requests used, then stopped.**
+
+| # | Request | Why |
+|---|---|---|
+| 1 | `GET /api/authenticate/prove` | `Nepse()` init |
+| 2 | `GET /api/nots/nepse-data/market-open` | market status |
+| 3 | `GET /api/nots/nepse-data/market-open` | payload id for call 4 |
+| 4 | `POST /api/nots/nepse-data/today-price` | no date |
+| 5 | `GET /api/nots/nepse-data/market-open` | payload id for call 6 |
+| 6 | `POST /api/nots/nepse-data/today-price?businessDate=2026-11-05` | dated snapshot |
+
+**Market status:** `{"isOpen": "Pre Open CLOSE", "asOf": "2026-11-06T10:45:00", "id": 80}`. Closed, dated 2026-11-06 — consistent with a non-trading Friday. Note this is a status string, not a trading calendar: it says nothing about whether 2026-11-05 has final data.
+
+**Call 4, `get_today_price()` with no date: 0 rows.** No `businessDate`, no `closePrice`, no `lastUpdatedTime` — there is nothing to inspect. This is the same silent-empty behaviour as the holiday case: on a closed day the undated call does not fall back to the last session, it returns `[]`. **The undated call must never be used as "the latest session".**
+
+**Call 6, `get_today_price(date="2026-11-05")`: 349 rows, all `businessDate = 2026-11-05`, 0 null `closePrice`.** So 2026-11-05 is final and complete at close level: **no real gaps and no untraded-symbol nulls** (there were no null closes to split into zero-volume vs real-gap buckets). Row count 349 vs 358 on 2026-11-04 and 354/349 on 2026-10-14/15 — in the normal band.
+
+**OHLC + previous close on 2026-11-05 (from the API):**
+
+| Symbol | Open | High | Low | Close | Prev close |
+|---|---|---|---|---|---|
+| NABIL | 553.0 | 553.0 | 545.0 | 550.0 | 550.0 |
+| NLIC | 741.0 | 747.8 | 728.5 | 739.0 | 742.9 |
+| UPPER | 193.0 | 195.8 | 193.0 | 193.0 | 193.9 |
+| SBL | 437.0 | 437.9 | 430.5 | 433.7 | 437.0 |
+
+`previousDayClosePrice` chains exactly: NABIL 550.0 = 2026-11-04 close, SBL 437.0 = 2026-11-04 close (both match the earlier 2026-11-04 snapshot). NLIC 742.9 and UPPER 193.9 were not in the earlier samples, so those two chains are **NOT VERIFIED**.
+
+**Volume: NOT VERIFIED.** The probe read `totalTradeQuantity` (null in this payload); the dated row schema actually uses **`totalTradedQuantity`**. The request cap was already spent, so the API volumes for the four symbols were never read. Do not copy `None` as a volume — read `totalTradedQuantity`. (Public-page volumes are in the cross-check below, but the API field itself is unread.)
+
+**Undated vs dated comparison: not comparable, 0 differences is vacuous.** The undated call returned 0 rows, so there was no shared symbol set to diff. The "0 field diffs" line in the probe output means nothing here and must not be quoted as evidence of stability; the earlier 2026-09-29 repeat-call result (363 symbols, 0 diffs) is still the only real repeatability evidence.
+
+**Public cross-check (ShareSansar "Today Share Price", page header `As of : 2026-11-05`):**
+
+| Symbol | API O/H/L/C + prev | ShareSansar O/H/L/C, Vol, Prev | Result |
+|---|---|---|---|
+| NABIL | 553.0 / 553.0 / 545.0 / 550.0, prev 550.0 | 553.00 / 553.00 / 545.00 / 550.00, vol 54,860.00, prev 550.00 | MATCH (4/4 + prev) |
+| SBL | 437.0 / 437.9 / 430.5 / 433.7, prev 437.0 | 437.00 / 437.90 / 430.50 / 433.70, vol 60,646.00, prev 437.00 | MATCH (4/4 + prev) |
+
+Bonus spot check while reading the same table: NLIC 741.00 / 747.80 / 728.50 / 739.00, vol 15,040, prev 742.90 — also matches the API. Volumes could not be compared against the API (see above), only read from the page.
+
+**Conclusion:** 2026-11-05 is a final, fully-populated session and 2026-11-06 is closed. Two things to carry forward: (a) the undated `get_today_price()` returns `[]` after close, so any forward collector must request an explicit `businessDate` and assert it, and (b) the volume field is `totalTradedQuantity` — re-read it with 2 requests before trusting any volume.
+
+Request accounting: **+6** (52 → 58). No bulk download; responses went to stdout and this document only.
