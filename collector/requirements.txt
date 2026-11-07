@@ -1,0 +1,4 @@
+# Collector dependencies. Both are pinned to exact versions (decision 12):
+# upgrading nepse-data-api is a reviewed change that re-runs the research probe.
+nepse-data-api==1.0.0.4
+pytest==9.2.0

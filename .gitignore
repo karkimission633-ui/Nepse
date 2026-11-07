@@ -16,6 +16,8 @@
 collector/.venv/
 __pycache__/
 .pytest_cache/
+# raw fetched snapshots (audit boundary, never committed)
+/data/
 
 # next.js
 /.next/
