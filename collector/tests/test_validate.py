@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import datetime as dt
 
+import pytest
+
 from collector.validate import (
     RULE_BUSINESS_DATE,
     RULE_DUPLICATE,
@@ -59,6 +61,14 @@ def test_http_500_is_error_not_empty():
 def test_missing_http_status_is_error():
     result = validate_day(good_day(), TRADE_DATE, None)
     assert result.status == STATUS_ERROR
+
+
+@pytest.mark.parametrize("http_status", [201, 204, 302, 304])
+def test_any_status_other_than_200_is_error(http_status):
+    result = validate_day(good_day(), TRADE_DATE, http_status)
+    assert result.status == STATUS_ERROR
+    assert result.is_error
+    assert result.row_count == 250
 
 
 def test_http_200_with_no_rows_is_empty_not_a_holiday():

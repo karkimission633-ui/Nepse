@@ -105,7 +105,8 @@ def validate_day(
     """Validate one dated snapshot against `requested_date`.
 
     Status meanings:
-      error    — HTTP status was an error (>=400) or missing; retry/mark a gap.
+      error    — the HTTP status was anything other than 200 (3xx included) or
+                 missing; retry/mark a gap.
       empty    — HTTP 200 and zero rows. This is NOT proof of a holiday.
       suspect  — rows were present but at least one row-level or day-level
                  rule failed; do not mark the day collected.
@@ -118,7 +119,7 @@ def validate_day(
         RULE_VOLUME, RULE_DUPLICATE, RULE_MIN_ROWS, RULE_ROW_DROP,
     )}
 
-    if http_status is None or http_status >= 400:
+    if http_status != 200:
         return ValidationResult(
             status=STATUS_ERROR,
             requested_date=requested,

@@ -35,13 +35,15 @@ import sys
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Mapping, Protocol, Sequence
+from urllib.parse import urlsplit
 
 import requests
 
-from .validate import STATUS_OK, validate_day
+from .validate import STATUS_ERROR, STATUS_OK, validate_day
 
 SOURCE_NAME = "nepse-data-api"
-BATCH_SIZE = 500
+BATCH_SIZE = 1000
+MAX_ROWS = 1000
 SUPABASE_URL_VAR = "SUPABASE_URL"
 SUPABASE_KEY_VAR = "SUPABASE_SERVICE_ROLE_KEY"
 REQUEST_TIMEOUT_SECONDS = 30
@@ -128,7 +130,7 @@ def _require_mapping(value: Any, what: str) -> Mapping[str, Any]:
 
 
 def _raw_number(value: Any) -> Any:
-    """Numbers are copied exactly as they appear in the JSON (no arithmetic)."""
+    """Numbers pass through unchanged (no arithmetic); not textually verbatim."""
     return value
 
 
@@ -136,6 +138,8 @@ def read_raw_file(path: Path) -> tuple[dt.date, Mapping[str, Any], list[Mapping[
     """Read and structurally check a raw fetch file."""
     if not path.is_file():
         raise LoadError(f"no such file: {path}")
+    if path.suffix != ".json":
+        raise LoadError(f"file must have a .json suffix, got {path.name!r}")
     try:
         payload = json.loads(path.read_text(encoding="utf-8"))
     except (OSError, json.JSONDecodeError) as exc:
@@ -146,6 +150,8 @@ def read_raw_file(path: Path) -> tuple[dt.date, Mapping[str, Any], list[Mapping[
     rows = data.get("rows")
     if not isinstance(rows, list):
         raise LoadError("rows must be a JSON array")
+    if len(rows) > MAX_ROWS:
+        raise LoadError(f"file has {len(rows)} rows, more than the {MAX_ROWS} row limit")
 
     file_date = _filename_date(path)
 
@@ -169,19 +175,15 @@ def read_raw_file(path: Path) -> tuple[dt.date, Mapping[str, Any], list[Mapping[
     return file_date, meta, rows  # type: ignore[return-value]
 
 
-def _run_error(meta: Mapping[str, Any], status: str) -> str | None:
+def _run_error(status: str, http_status: int | None) -> str | None:
+    """Run-row error text: status and http_status only.
+
+    ``meta.error`` is deliberately not persisted: it is file-supplied text that
+    could carry anything, and the run row only needs to say what the day was.
+    """
     if status == STATUS_OK:
         return None
-    explicit = meta.get("error")
-    if isinstance(explicit, str) and explicit.strip():
-        return explicit.strip()
-    if status == "empty":
-        return f"HTTP {meta.get('http_status')} with 0 rows (gap, not proof of a holiday)"
-    if status == "error":
-        return f"HTTP {meta.get('http_status')} fetch error"
-    per_rule = meta.get("per_rule_counts") or {}
-    failed = ", ".join(f"{k}={v}" for k, v in per_rule.items() if v)
-    return f"validation failed: {failed or 'unspecified'}"
+    return f"fetch status={status} http_status={http_status}"
 
 
 def build_plan(
@@ -207,7 +209,7 @@ def build_plan(
         "rows_rejected": len(result.rejected_rows),
         "source": SOURCE_NAME,
         "fetched_at": meta.get("fetched_at"),
-        "error": _run_error(meta, result.status),
+        "error": _run_error(result.status, http_status),
     }
 
     if result.status != STATUS_OK:
@@ -263,13 +265,31 @@ def build_plan(
     )
 
 
+def _record_load_failure(writer: Writer, plan: LoadPlan, stage: str) -> None:
+    """Best-effort error run row after a write failure; never masks the original error."""
+    run = dict(plan.run)
+    run["status"] = STATUS_ERROR
+    run["error"] = f"load failed at {stage}"
+    try:
+        writer.insert(RUNS_TABLE, [run])
+    except Exception:
+        return
+
+
 def commit_plan(plan: LoadPlan, writer: Writer) -> None:
     """Write a plan in the required order: instruments, prices, then the run row."""
     if plan.writes_prices:
-        for batch in chunked(plan.instruments):
-            writer.upsert(INSTRUMENTS_TABLE, batch, INSTRUMENTS_CONFLICT)
-        for batch in chunked(plan.prices):
-            writer.upsert(PRICES_TABLE, batch, PRICES_CONFLICT)
+        stages = (
+            ("instruments", INSTRUMENTS_TABLE, plan.instruments, INSTRUMENTS_CONFLICT),
+            ("prices", PRICES_TABLE, plan.prices, PRICES_CONFLICT),
+        )
+        for stage, table, rows, conflict in stages:
+            try:
+                for batch in chunked(rows):
+                    writer.upsert(table, batch, conflict)
+            except Exception:
+                _record_load_failure(writer, plan, stage)
+                raise
     writer.insert(RUNS_TABLE, [plan.run])
 
 
@@ -297,16 +317,22 @@ class PostgrestWriter:
 
     def _post(self, table: str, rows: Sequence[Mapping[str, Any]], prefer: str, params=None) -> None:
         url = f"{self.base_url}/rest/v1/{table}"
-        response = self.session.post(
-            url,
-            params=params or {},
-            json=list(rows),
-            headers={"Prefer": prefer},
-            timeout=self.timeout,
-        )
-        if response.status_code >= 300:
-            # The body is server error text, never credentials.
-            raise LoadError(f"{table}: HTTP {response.status_code} {response.text[:300]}".strip())
+        try:
+            response = self.session.post(
+                url,
+                params=params or {},
+                json=list(rows),
+                headers={"Prefer": prefer},
+                timeout=self.timeout,
+                allow_redirects=False,
+            )
+        except requests.RequestException as exc:
+            # Only the class name: the message may carry a URL or a key.
+            raise LoadError(f"{table}: {type(exc).__name__}") from exc
+        status = response.status_code
+        if not 200 <= status < 300:
+            # Never quote the body: it is server text and may hold anything.
+            raise LoadError(f"{table}: HTTP {status}")
 
     def upsert(self, table: str, rows: Sequence[Mapping[str, Any]], conflict: str) -> None:
         if not rows:
@@ -324,6 +350,14 @@ class PostgrestWriter:
         self._post(table, rows, prefer="return=minimal")
 
 
+def _is_allowed_url(url: str) -> bool:
+    """HTTPS anywhere; plain HTTP only for a loopback host."""
+    if url.startswith("https://"):
+        return True
+    parts = urlsplit(url)
+    return parts.scheme == "http" and parts.hostname in ("localhost", "127.0.0.1")
+
+
 def writer_from_env(env: Mapping[str, str] | None = None) -> PostgrestWriter:
     """Build the real writer from the process environment, or explain what is missing."""
     environ = os.environ if env is None else env
@@ -334,7 +368,14 @@ def writer_from_env(env: Mapping[str, str] | None = None) -> PostgrestWriter:
             + ", ".join(missing)
             + " (set them in the shell; this module never reads .env files)"
         )
-    return PostgrestWriter(environ[SUPABASE_URL_VAR], environ[SUPABASE_KEY_VAR])
+    url = environ[SUPABASE_URL_VAR]
+    if not _is_allowed_url(url):
+        # The value is never printed: only the variable name and the rule.
+        raise LoadError(
+            f"{SUPABASE_URL_VAR} must start with https:// "
+            "(http://localhost and http://127.0.0.1 are the only exceptions)"
+        )
+    return PostgrestWriter(url, environ[SUPABASE_KEY_VAR])
 
 
 def run(
@@ -372,6 +413,10 @@ def main(argv: Sequence[str] | None = None) -> int:
         return run(args.file, commit=args.commit)
     except LoadError as exc:
         print(f"load failed: {exc}", file=sys.stderr)
+        return 1
+    except Exception as exc:
+        # Never a traceback and never the exception text: it may carry secrets.
+        print(f"load failed: unexpected {type(exc).__name__}", file=sys.stderr)
         return 1
 
 

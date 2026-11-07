@@ -9,6 +9,7 @@ import sys
 from pathlib import Path
 
 import pytest
+import requests
 
 from collector import load
 
@@ -31,6 +32,56 @@ class FakeWriter:
 
     def payloads(self, kind, table):
         return [row for c in self.calls if c[0] == kind and c[1] == table for row in c[3]]
+
+
+class FailingWriter(FakeWriter):
+    """Fails the upsert for one table only."""
+
+    def __init__(self, fail_table):
+        super().__init__()
+        self.fail_table = fail_table
+
+    def upsert(self, table, rows, conflict):
+        if table == self.fail_table:
+            raise RuntimeError(f"{table} boom")
+        super().upsert(table, rows, conflict)
+
+
+class FailingRunInsertWriter(FailingWriter):
+    """Fails the price upsert, and also fails the best-effort error run row."""
+
+    def __init__(self):
+        super().__init__(load.PRICES_TABLE)
+
+    def insert(self, table, rows):
+        self.calls.append(("insert", table, None, [dict(r) for r in rows]))
+        raise RuntimeError("run insert boom")
+
+
+class FakeResponse:
+    def __init__(self, status_code: int, body: str = "") -> None:
+        self.status_code = status_code
+        self.text = body
+
+
+class FakeSession:
+    """Stands in for requests.Session: answers from a scripted list of results."""
+
+    def __init__(self, results):
+        self.results = list(results)
+        self.headers: dict[str, str] = {}
+        self.calls: list[tuple[str, dict]] = []
+
+    def post(self, url, **kwargs):
+        self.calls.append((url, kwargs))
+        result = self.results.pop(0)
+        if isinstance(result, Exception):
+            raise result
+        return result
+
+
+def make_writer(session):
+    return load.PostgrestWriter("https://example.supabase.co", "service-key", session=session)
 
 
 def make_rows(count: int = 210, business_date: str = "2026-11-06") -> list[dict]:
@@ -129,9 +180,9 @@ def test_missing_turnover_and_trades_fields_become_null_not_guessed(tmp_path):
 @pytest.mark.parametrize(
     "status,http_status,expected_error",
     [
-        ("suspect", 200, "validation failed: unspecified"),
-        ("empty", 200, "0 rows"),
-        ("error", 500, "HTTP 500"),
+        ("suspect", 200, "fetch status=suspect http_status=200"),
+        ("empty", 200, "fetch status=empty http_status=200"),
+        ("error", 500, "fetch status=error http_status=500"),
     ],
 )
 def test_non_ok_files_write_only_one_run_row(tmp_path, status, http_status, expected_error):
@@ -161,6 +212,38 @@ def test_non_ok_files_write_only_one_run_row(tmp_path, status, http_status, expe
     assert expected_error in run_row["error"]
 
 
+def test_http_302_file_loads_no_prices(tmp_path):
+    path = write_raw(tmp_path, "2026-11-06", status="error", http_status=302)
+    writer = FakeWriter()
+
+    assert load.run(path, commit=True, writer=writer) == 0
+
+    assert writer.tables("upsert") == []
+    run_row = writer.payloads("insert", load.RUNS_TABLE)[0]
+    assert run_row["status"] == "error"
+    assert run_row["http_status"] == 302
+    assert run_row["error"] == "fetch status=error http_status=302"
+
+
+def test_meta_error_text_is_never_persisted(tmp_path):
+    path = write_raw(
+        tmp_path,
+        "2026-11-06",
+        rows=[],
+        status="error",
+        http_status=500,
+        error="SECRET123 upstream said apikey=SECRETKEY",
+    )
+    writer = FakeWriter()
+
+    assert load.run(path, commit=True, writer=writer) == 0
+
+    run_row = writer.payloads("insert", load.RUNS_TABLE)[0]
+    assert run_row["error"] == "fetch status=error http_status=500"
+    assert "SECRET123" not in json.dumps(writer.calls)
+    assert "SECRETKEY" not in json.dumps(writer.calls)
+
+
 def test_ok_commit_writes_in_order(tmp_path):
     path = write_raw(tmp_path, "2026-11-06")
     writer = FakeWriter()
@@ -177,20 +260,51 @@ def test_ok_commit_writes_in_order(tmp_path):
     assert writer.calls[1][2] == "symbol,trade_date"
 
 
-def test_batching_splits_1200_rows(tmp_path):
-    path = write_raw(tmp_path, "2026-11-06", rows=make_rows(1200))
+def test_chunking_at_zero_one_and_a_thousand_rows():
+    assert load.chunked([], 1000) == []
+    assert [len(batch) for batch in load.chunked(make_rows(1), 1000)] == [1]
+    assert [len(batch) for batch in load.chunked(make_rows(1000), 1000)] == [1000]
+    assert [len(batch) for batch in load.chunked(make_rows(1001), 1000)] == [1000, 1]
+    assert load.BATCH_SIZE == 1000
+
+
+def test_more_than_1000_rows_is_refused_with_nothing_written(tmp_path):
+    path = write_raw(tmp_path, "2026-11-06", rows=make_rows(1001))
     writer = FakeWriter()
 
-    assert load.run(path, commit=True, writer=writer) == 0
+    with pytest.raises(load.LoadError, match="1000"):
+        load.run(path, commit=True, writer=writer)
 
-    price_batches = [len(c[3]) for c in writer.calls if c[0] == "upsert" and c[1] == load.PRICES_TABLE]
-    instrument_batches = [len(c[3]) for c in writer.calls if c[0] == "upsert" and c[1] == load.INSTRUMENTS_TABLE]
-    assert price_batches == [500, 500, 200]
-    assert instrument_batches == [500, 500, 200]
-    assert max(max(price_batches), max(instrument_batches)) <= load.BATCH_SIZE
+    assert writer.calls == []
 
 
-def test_idempotent_re_run_builds_identical_payloads(tmp_path):
+def test_failure_at_prices_records_error_run_row(tmp_path):
+    path = write_raw(tmp_path, "2026-11-06")
+    writer = FailingWriter(load.PRICES_TABLE)
+
+    with pytest.raises(RuntimeError, match="daily_prices boom"):
+        load.run(path, commit=True, writer=writer)
+
+    assert writer.tables("upsert") == [load.INSTRUMENTS_TABLE]
+    run_rows = writer.payloads("insert", load.RUNS_TABLE)
+    assert len(run_rows) == 1
+    assert run_rows[0]["status"] == "error"
+    assert run_rows[0]["error"] == "load failed at prices"
+    assert run_rows[0]["trade_date"] == "2026-11-06"
+
+
+def test_failed_error_run_insert_still_raises_the_original_error(tmp_path):
+    path = write_raw(tmp_path, "2026-11-06")
+    writer = FailingRunInsertWriter()
+
+    with pytest.raises(RuntimeError, match="daily_prices boom"):
+        load.run(path, commit=True, writer=writer)
+
+    assert writer.tables("insert") == [load.RUNS_TABLE]
+
+
+def test_payload_is_deterministic_across_runs(tmp_path):
+    """Database-level idempotency is verified manually in the first real run."""
     path = write_raw(tmp_path, "2026-11-06")
 
     first, second = FakeWriter(), FakeWriter()
@@ -205,6 +319,15 @@ def test_wrong_source_is_rejected(tmp_path):
 
     with pytest.raises(load.LoadError, match="meta.source"):
         load.run(path, commit=True, writer=FakeWriter())
+
+
+def test_non_json_suffix_is_rejected(tmp_path):
+    path = write_raw(tmp_path, "2026-11-06")
+    txt_path = path.with_suffix(".txt")
+    path.rename(txt_path)
+
+    with pytest.raises(load.LoadError, match=r"\.json"):
+        load.run(txt_path, commit=True, writer=FakeWriter())
 
 
 def test_filename_and_requested_date_mismatch_is_rejected(tmp_path):
@@ -249,6 +372,96 @@ def test_env_present_builds_writer(tmp_path, monkeypatch):
     with pytest.raises(load.LoadError) as excinfo:
         load.writer_from_env({"SUPABASE_URL": "https://example.supabase.co"})
     assert "SUPABASE_SERVICE_ROLE_KEY" in str(excinfo.value)
+
+
+@pytest.mark.parametrize("url", ["http://localhost:54321", "http://127.0.0.1:54321"])
+def test_local_http_url_is_allowed(url):
+    writer = load.writer_from_env({"SUPABASE_URL": url, "SUPABASE_SERVICE_ROLE_KEY": "k"})
+    assert isinstance(writer, load.PostgrestWriter)
+
+
+@pytest.mark.parametrize(
+    "url",
+    [
+        "http://db.example.com",
+        "http://localhost.evil.example",
+        "ftp://db.example.com",
+        "db.example.com",
+    ],
+)
+def test_non_https_non_local_url_is_rejected_without_leaking_it(url):
+    with pytest.raises(load.LoadError) as excinfo:
+        load.writer_from_env({"SUPABASE_URL": url, "SUPABASE_SERVICE_ROLE_KEY": "k"})
+
+    message = str(excinfo.value)
+    assert load.SUPABASE_URL_VAR in message
+    assert url not in message
+    assert "db.example.com" not in message
+    assert "localhost.evil" not in message
+
+
+def test_error_message_has_only_table_and_status(tmp_path):
+    session = FakeSession([FakeResponse(400, '{"message":"SECRET123"}')])
+    writer = make_writer(session)
+
+    with pytest.raises(load.LoadError) as excinfo:
+        writer.upsert(load.PRICES_TABLE, [{"symbol": "SYM000"}], "symbol,trade_date")
+
+    message = str(excinfo.value)
+    assert message == "daily_prices: HTTP 400"
+    assert "SECRET123" not in message
+
+
+def test_request_exception_is_wrapped_with_class_name_only():
+    session = FakeSession([requests.ConnectionError("apikey=SECRETKEY123 boom")])
+    writer = make_writer(session)
+
+    with pytest.raises(load.LoadError) as excinfo:
+        writer.insert(load.RUNS_TABLE, [{"status": "ok"}])
+
+    message = str(excinfo.value)
+    assert message == "collector_runs: ConnectionError"
+    assert "SECRETKEY123" not in message
+
+
+def test_redirect_response_raises_and_no_further_request_is_made():
+    session = FakeSession([FakeResponse(302)])
+    writer = make_writer(session)
+
+    with pytest.raises(load.LoadError, match="HTTP 302"):
+        writer.upsert(load.INSTRUMENTS_TABLE, [{"symbol": "SYM000"}], "symbol")
+
+    assert len(session.calls) == 1
+    _, kwargs = session.calls[0]
+    assert kwargs["allow_redirects"] is False
+
+
+def test_every_request_disables_redirects(tmp_path):
+    path = write_raw(tmp_path, "2026-11-06")
+    session = FakeSession([FakeResponse(201), FakeResponse(201), FakeResponse(201)])
+
+    assert load.run(path, commit=True, writer=make_writer(session)) == 0
+
+    assert len(session.calls) == 3
+    assert all(kwargs["allow_redirects"] is False for _, kwargs in session.calls)
+
+
+def test_main_catches_unexpected_errors_without_a_traceback(tmp_path, monkeypatch, capsys):
+    path = write_raw(tmp_path, "2026-11-06")
+
+    def boom(*args, **kwargs):
+        raise RuntimeError("SECRET123 apikey=SECRETKEY")
+
+    monkeypatch.setattr(load, "run", boom)
+
+    assert load.main(["--file", str(path), "--commit"]) == 1
+
+    captured = capsys.readouterr()
+    printed = captured.out + captured.err
+    assert "SECRET123" not in printed
+    assert "SECRETKEY" not in printed
+    assert "Traceback" not in printed
+    assert "RuntimeError" in printed
 
 
 def test_dry_run_needs_no_env_and_writes_nothing(tmp_path, capsys, monkeypatch):
