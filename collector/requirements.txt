@@ -1,4 +1,7 @@
-# Collector dependencies. Both are pinned to exact versions (decision 12):
+# Collector dependencies. Pinned to exact versions (decision 12):
 # upgrading nepse-data-api is a reviewed change that re-runs the research probe.
 nepse-data-api==1.0.0.4
+# direct dependency of the load stage (PostgREST over HTTP)
+requests==2.34.2
+# test only
 pytest==9.2.0

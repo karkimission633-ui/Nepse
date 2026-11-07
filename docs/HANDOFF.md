@@ -1,5 +1,5 @@
 # Handoff State (update this at the end of every session)
-Last updated by: Buffy (Freebuff) on 2026-11-07 (collector fetch-stage session)
+Last updated by: Buffy (Freebuff) on 2026-11-07 (collector load-stage session)
 Last commit: (uncommitted working tree; commit before the next session)
 
 ## Where we are
@@ -10,6 +10,7 @@ Last commit: (uncommitted working tree; commit before the next session)
 - **Fetch stage exists (decision 12):** `collector/nepse_client.py` is the only module importing `nepse_data_api`; `fetch_day(date)` returns `(rows, http_status, library_version)`, instruments the library's session to capture the real status, throttles to ~1 request/second, sends a clear User-Agent, refuses redirects, and makes one retry on HTTP 5xx/timeout. `collector/fetch.py` (`python -m collector.fetch --date YYYY-MM-DD [--dry-run] [--previous-count N]`) validates and writes `data/raw/YYYY-MM-DD.json` with `meta` + `rows`; exit codes 0 ok / 2 empty / 3 suspect / 1 error. It has no Supabase variables and never reads `.env`. `data/` is git-ignored. Dependencies pinned in `collector/requirements.txt` (`nepse-data-api==1.0.0.4`, `pytest==9.2.0`).
 - **Live fetch smoke test 2026-11-07 (6 HTTP requests total, both runs `--dry-run`):** `2026-11-06` (Friday) → HTTP 200, **336 rows**, status `ok`, 0 rejected; `2026-11-01` (Sunday) → HTTP 200, 0 rows, status `empty`. 3 requests per run (authenticate + market-open + today-price); a run that hits a 5xx/timeout costs 4 because of the retry. Nothing was written to disk or to a database.
 - `collector/smoke_test.py` was actually run (11 dated snapshots). `collector/research_probe.py` was rewritten as a request-capped read-only probe; both print to stdout only.
+- **Load stage exists:** `collector/load.py` (`python -m collector.load --file data/raw/YYYY-MM-DD.json [--commit]`). Default is a dry run that prints the plan and makes no network calls; `--commit` reads `SUPABASE_URL` and `SUPABASE_SERVICE_ROLE_KEY` from the **process environment only** and writes via PostgREST (`Prefer: resolution=merge-duplicates`) in batches of ≤500. It checks `meta.source`, that `meta.requested_date` matches the filename, and re-runs `validate_day`; it **refuses** a file whose `meta.status` disagrees with re-validation, so hand-edited statuses cannot get prices in. Only `ok` files write `instruments` (symbol, `securityName`, sector null) and `daily_prices` (open/high/low/close, `volume`←`totalTradedQuantity`, `prev_close`←`previousDayClosePrice`, `turnover`←`totalTradedValue`, `trades`←`totalTrades`, source, fetched_at — numbers copied verbatim); `empty`/`error`/`suspect` write **one `collector_runs` row and no price rows**. Upserts are idempotent; re-loading the same file builds identical payloads. The writer is injectable (`Writer` protocol) so tests use a fake, and a test enforces that `load.py` never imports `nepse_data_api`, `collector.nepse_client` or `collector.fetch`. `pytest collector/tests` → **50 passed**, all offline.
 - **Latest-session check 2026-11-06 (6/6 requests, cap 6)**: market closed (`isOpen: "Pre Open CLOSE"`, `asOf 2026-11-06T10:45`), 2026-11-05 is a final session with 349 rows, 0 null closes, and NABIL/SBL matched ShareSansar exactly. Addendum in `docs/phase2-research.md` §7 and probe in `collector/latest_session_check.py`. Volume was NOT read (wrong field name, cap spent). Nothing was applied, backfilled or written to a database.
 
 ## Key research facts (details in docs/phase2-research.md)
@@ -31,12 +32,13 @@ Last commit: (uncommitted working tree; commit before the next session)
 - Probes used **73 requests total** (41 research gate + 11 history depth + 6 latest-session + 15 history/volume); every `today-price` call also fetches `market-open`, so budget ~2 requests per day for a collector.
 
 ## Next task (from the supervisor)
-1. **Load stage** (holds secrets): parse `data/raw/YYYY-MM-DD.json`, write `daily_prices` and `collector_runs` in Supabase (needs migration 003 applied first — supervisor's call).
-2. **Backfill walker** that discovers the reachable window by walking backward day by day and stopping after several consecutive hard errors (never records 0 rows as "market closed").
-3. **GitHub Actions workflow** running the fetch and load stages with cron `45 9 * * 1-5`.
+1. **Backfill walker** that discovers the reachable window by walking backward day by day and stopping after several consecutive hard errors (never records 0 rows as "market closed").
+2. **GitHub Actions workflow** running the fetch and load stages with cron `45 9 * * 1-5`.
+
+Before either, the supervisor applies migration 003 manually; the load stage has only been exercised against a fake writer, never a real database.
 
 ## Last task (completed 2026-11-07)
-Part 2 of the collector: `collector/nepse_client.py`, `collector/fetch.py`, `collector/requirements.txt`, `data/` in `.gitignore`, and 12 new offline pytest tests (34 total). Live smoke test used exactly **6 requests** (`2026-11-06` → 200/336 rows/ok, `2026-11-01` → 200/0 rows/empty), both `--dry-run`; no database, no `.env` read. Previous task (2026-11-06): migration 003 rewrite, `calendar.py`, `validate.py`, 22 tests.
+Part 3 of the collector: `collector/load.py` and 16 new offline tests (50 total). No network, no database, no `.env` read; nothing applied. Previous part 2 of the collector: `collector/nepse_client.py`, `collector/fetch.py`, `collector/requirements.txt`, `data/` in `.gitignore`, and 12 new offline pytest tests (34 total). Live smoke test used exactly **6 requests** (`2026-11-06` → 200/336 rows/ok, `2026-11-01` → 200/0 rows/empty), both `--dry-run`; no database, no `.env` read. Previous task (2026-11-06): migration 003 rewrite, `calendar.py`, `validate.py`, 22 tests.
 
 ## Known issues and shortcuts
 - Default starting cash hard-coded at 50000 in the create-user route.
@@ -51,6 +53,9 @@ Part 2 of the collector: `collector/nepse_client.py`, `collector/fetch.py`, `col
 - `nepse-data-api` is a 5-commit, single-author, reverse-engineered wrapper: treat endpoint changes as expected failures.
 - A fetch run costs 3 HTTP requests (authenticate, market-open, today-price) and 4 if the retry fires; the retry only exists for 5xx/timeout, so a failing run is not free.
 - 2026-11-06 was a real session but returned **336 rows**, fewer than 2026-11-05's 349; row counts drift between sessions, so the 85% drop check (not an equal-count check) is the right guard.
+- **`collector_runs` has no unique key**, so reloading the same file appends another run row (prices stay idempotent). A later migration should add `unique (trade_date, source)` (or load should switch to an upsert) before the daily job relies on one run row per day.
+- `turnover` and `trades` are mapped from `totalTradedValue` and `totalTrades` (the names recorded in `docs/phase2-research.md` §3); if the source ever omits them the columns are written as null by design, not guessed. Neither field has been checked against a public page.
+- `daily_prices` requires non-null open/high/low/close, so a `suspect` day is deliberately never partially loaded; fixing bad rows is a manual, reviewed step.
 - TLS verification is off for the collector client by decision 11 (host `www.nepalstock.com.np`, no redirects allowed); redirects are now refused, so any future 3xx shows up as an error rather than a silent follow.
 
 ## Do not touch
