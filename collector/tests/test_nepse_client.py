@@ -53,13 +53,15 @@ class FakeAdapter(HTTPAdapter):
 class FakeNepse:
     """Mimics the library: swallows every error and returns []."""
 
-    def __init__(self, adapter: FakeAdapter):
+    def __init__(self, adapter: FakeAdapter, base_url: str = "https://www.nepalstock.com.np"):
+        self.base_url = base_url
         self.session = requests.Session()
         self.session.mount("https://", adapter)
+        self.session.mount("http://", adapter)
         self.adapter = adapter
 
     def get_today_price(self, size=500, date=None, use_cache=True):
-        url = f"https://www.nepalstock.com.np/api/nots/nepse-data/today-price?size={size}&businessDate={date}"
+        url = f"{self.base_url}/api/nots/nepse-data/today-price?size={size}&businessDate={date}"
         try:
             response = self.session.post(url, json={"id": 1})
             response.raise_for_status()
@@ -75,9 +77,9 @@ def fast_and_offline(monkeypatch):
     monkeypatch.setattr(nepse_client, "RETRY_BACKOFF_SECONDS", 0.0)
 
 
-def _install(monkeypatch, items) -> FakeAdapter:
+def _install(monkeypatch, items, base_url: str = "https://www.nepalstock.com.np") -> FakeAdapter:
     adapter = FakeAdapter(items)
-    monkeypatch.setattr(nepse_client, "_build_client", lambda: FakeNepse(adapter))
+    monkeypatch.setattr(nepse_client, "_build_client", lambda: FakeNepse(adapter, base_url))
     return adapter
 
 
@@ -144,3 +146,39 @@ def test_session_request_is_restored_after_fetch(monkeypatch):
     nepse_client.fetch_day("2026-11-06")
 
     assert requests.Session.request is original
+
+
+@pytest.mark.parametrize(
+    "base_url",
+    ["https://evil.example.com", "http://www.nepalstock.com.np"],
+)
+def test_other_host_or_plain_http_is_refused_and_never_sent(monkeypatch, base_url):
+    adapter = _install(monkeypatch, [(200, {"content": [_row("NABIL")]})], base_url=base_url)
+
+    rows, status, _ = nepse_client.fetch_day("2026-11-06")
+
+    assert rows == []
+    assert status == nepse_client.BLOCKED_HTTP_STATUS
+    assert adapter.sent == [], "a request to another host must never leave the process"
+
+
+def test_exception_message_never_reaches_state_or_output(monkeypatch, capsys):
+    states: list = []
+    base_state = nepse_client._FetchState
+
+    class RecordingState(base_state):  # type: ignore[misc, valid-type]
+        def __init__(self, *args, **kwargs):
+            super().__init__(*args, **kwargs)
+            states.append(self)
+
+    monkeypatch.setattr(nepse_client, "_FetchState", RecordingState)
+    _install(monkeypatch, [requests.ReadTimeout("SECRET123 read timed out")])
+
+    rows, status, _ = nepse_client.fetch_day("2026-11-06")
+
+    printed = capsys.readouterr()
+    assert rows == []
+    assert "SECRET123" not in printed.out + printed.err
+    assert states, "fetch_day must create a state"
+    assert all("SECRET123" not in (state.error or "") for state in states)
+    assert states[-1].error == "ReadTimeout"

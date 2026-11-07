@@ -12,7 +12,9 @@ means "market closed".
 TLS: the library ships with verification disabled. Decision 11 confines that
 workaround to this one client instance, for the single host we talk to
 (``www.nepalstock.com.np``), with no automatic redirects. No other module may
-set ``verify=False``.
+set ``verify=False``. Every request is host-pinned: only ``https://`` to
+``TARGET_HOST`` is sent, anything else is refused before it leaves the process.
+Error text stored in ``_FetchState`` is the exception class name only.
 """
 
 from __future__ import annotations
@@ -22,6 +24,7 @@ import time
 from contextlib import contextmanager
 from dataclasses import dataclass
 from typing import Any, Iterator, Mapping
+from urllib.parse import urlsplit
 
 import requests
 
@@ -31,6 +34,9 @@ from nepse_data_api import Nepse
 SOURCE_NAME = "nepse-data-api"
 TARGET_HOST = "www.nepalstock.com.np"
 USER_AGENT = "nepse-sim-collector/0.1 (educational paper-trading simulator; ~1 request/second)"
+# Recorded when a request is refused before it is sent (so there is no real
+# HTTP status). Any value other than 200 is an error downstream.
+BLOCKED_HTTP_STATUS = 0
 
 # Politeness: at most one request per second, process-wide.
 MIN_REQUEST_INTERVAL_SECONDS = 1.0
@@ -41,6 +47,10 @@ RETRY_BACKOFF_SECONDS = 1.2
 RETRY_STATUS_MIN = 500
 
 _last_request_started = 0.0
+
+
+class BlockedHostError(Exception):
+    """A request was refused before sending because it was not https://TARGET_HOST."""
 
 
 def library_version() -> str:
@@ -73,13 +83,29 @@ def _throttle() -> None:
 def _instrumented_requests(state: _FetchState) -> Iterator[_FetchState]:
     """Patch ``requests.Session.request`` while this block runs.
 
+    WARNING: this is a process-wide monkey patch of ``requests.Session.request``
+    (restored in ``finally``). It is safe only for a single-threaded CLI
+    process; never call :func:`fetch_day` concurrently — another thread would
+    race the patch and could see or restore the wrong function.
+
+    Every request is checked before it leaves the process: only ``https://``
+    requests whose hostname is exactly ``TARGET_HOST`` are sent. Anything else
+    is refused, recorded as ``BLOCKED_HTTP_STATUS`` with error
+    ``BlockedHostError``, and never reaches the network.
+
     Patching the class (rather than one instance) is what lets us see the
-    authentication request the library makes inside its constructor. The
-    original is always restored.
+    authentication request the library makes inside its constructor.
     """
     original = requests.Session.request
 
     def request(session: requests.Session, method: str, url: str, **kwargs: Any) -> requests.Response:
+        parts = urlsplit(url)
+        if parts.scheme != "https" or parts.hostname != TARGET_HOST:
+            # Decision 11: talk to one host only. Send nothing, record the
+            # failure, and let the error abort this request.
+            state.http_status = BLOCKED_HTTP_STATUS
+            state.error = "BlockedHostError"
+            raise BlockedHostError("request refused: destination is not the allowed host")
         _throttle()
         kwargs.setdefault("timeout", REQUEST_TIMEOUT_SECONDS)
         # Decision 11: no automatic redirects to another host.
@@ -89,7 +115,8 @@ def _instrumented_requests(state: _FetchState) -> Iterator[_FetchState]:
             response = original(session, method, url, **kwargs)
         except requests.RequestException as exc:
             state.http_status = None
-            state.error = f"{type(exc).__name__}: {exc}"
+            # Class name only: exception text can carry URLs, keys or bodies.
+            state.error = type(exc).__name__
             raise
         state.http_status = response.status_code
         state.error = None if response.status_code < 400 else f"HTTP {response.status_code}"
@@ -141,7 +168,8 @@ def fetch_day(date: _dt.date | str) -> tuple[list[Mapping[str, Any]], int | None
     Returns ``(rows, http_status, library_version)``. ``rows`` is what the
     library returned (``[]`` on its internal errors, which is why the status
     matters). ``http_status`` is the status of the last HTTP response seen, or
-    ``None`` when the failure was a timeout/connection error.
+    ``None`` when the failure was a timeout/connection error, or
+    ``BLOCKED_HTTP_STATUS`` when a request was refused before sending.
 
     One retry is made on a 5xx or transport failure; after that the error is
     returned as-is — this function never fabricates rows.
@@ -156,7 +184,7 @@ def fetch_day(date: _dt.date | str) -> tuple[list[Mapping[str, Any]], int | None
             client = _build_client()
         except Exception as exc:  # auth/transport failure during construction
             if state.error is None:
-                state.error = f"{type(exc).__name__}: {exc}"
+                state.error = type(exc).__name__
             return [], state.http_status, version
 
         for attempt in range(1, MAX_ATTEMPTS + 1):
@@ -166,7 +194,7 @@ def fetch_day(date: _dt.date | str) -> tuple[list[Mapping[str, Any]], int | None
             except Exception as exc:  # the library normally swallows these
                 rows = []
                 if state.error is None:
-                    state.error = f"{type(exc).__name__}: {exc}"
+                    state.error = type(exc).__name__
 
             if _retryable(state.http_status) and attempt < MAX_ATTEMPTS:
                 time.sleep(RETRY_BACKOFF_SECONDS)

@@ -58,6 +58,14 @@ class FailingRunInsertWriter(FailingWriter):
         raise RuntimeError("run insert boom")
 
 
+class RunInsertFailingWriter(FakeWriter):
+    """Writes the price rows, then fails the final collector_runs insert."""
+
+    def insert(self, table, rows):
+        self.calls.append(("insert", table, None, [dict(r) for r in rows]))
+        raise RuntimeError("body SECRET123 from the server")
+
+
 class FakeResponse:
     def __init__(self, status_code: int, body: str = "") -> None:
         self.status_code = status_code
@@ -258,6 +266,44 @@ def test_ok_commit_writes_in_order(tmp_path):
     ]
     assert writer.calls[0][2] == "symbol"
     assert writer.calls[1][2] == "symbol,trade_date"
+
+
+def test_file_just_over_the_size_limit_is_refused_without_parsing(tmp_path):
+    path = tmp_path / "2026-11-06.json"
+    path.write_bytes(b"x" * (load.MAX_FILE_BYTES + 1))
+
+    with pytest.raises(load.LoadError) as excinfo:
+        load.run(path, commit=False)
+
+    message = str(excinfo.value)
+    assert "5 MiB" in message
+    assert "cannot read" not in message, "the file must be refused before the JSON is parsed"
+
+
+def test_file_just_under_the_size_limit_is_accepted(tmp_path):
+    path = write_raw(tmp_path, "2026-11-06")
+    payload = json.loads(path.read_text(encoding="utf-8"))
+    payload["padding"] = ""
+    size_without_padding = len(json.dumps(payload).encode("utf-8"))
+    payload["padding"] = "x" * (load.MAX_FILE_BYTES - 1 - size_without_padding)
+    path.write_text(json.dumps(payload), encoding="utf-8")
+
+    assert path.stat().st_size == load.MAX_FILE_BYTES - 1
+    assert load.run(path, commit=False) == 0
+
+
+def test_failed_run_row_insert_raises_load_error_without_body_text(tmp_path):
+    path = write_raw(tmp_path, "2026-11-06")
+    writer = RunInsertFailingWriter()
+
+    with pytest.raises(load.LoadError) as excinfo:
+        load.run(path, commit=True, writer=writer)
+
+    message = str(excinfo.value)
+    assert message == "load failed at run-row"
+    assert "SECRET123" not in message
+    assert writer.tables("upsert") == [load.INSTRUMENTS_TABLE, load.PRICES_TABLE]
+    assert writer.tables("insert") == [load.RUNS_TABLE], "no second insert attempt"
 
 
 def test_chunking_at_zero_one_and_a_thousand_rows():

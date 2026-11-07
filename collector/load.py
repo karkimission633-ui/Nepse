@@ -44,6 +44,8 @@ from .validate import STATUS_ERROR, STATUS_OK, validate_day
 SOURCE_NAME = "nepse-data-api"
 BATCH_SIZE = 1000
 MAX_ROWS = 1000
+MAX_FILE_BYTES = 5 * 1024 * 1024
+FILE_LIMIT_LABEL = "5 MiB"
 SUPABASE_URL_VAR = "SUPABASE_URL"
 SUPABASE_KEY_VAR = "SUPABASE_SERVICE_ROLE_KEY"
 REQUEST_TIMEOUT_SECONDS = 30
@@ -140,6 +142,9 @@ def read_raw_file(path: Path) -> tuple[dt.date, Mapping[str, Any], list[Mapping[
         raise LoadError(f"no such file: {path}")
     if path.suffix != ".json":
         raise LoadError(f"file must have a .json suffix, got {path.name!r}")
+    if os.stat(path).st_size > MAX_FILE_BYTES:
+        # Name only the limit: no path, no byte count, nothing from the file.
+        raise LoadError(f"raw file exceeds the {FILE_LIMIT_LABEL} limit")
     try:
         payload = json.loads(path.read_text(encoding="utf-8"))
     except (OSError, json.JSONDecodeError) as exc:
@@ -290,7 +295,12 @@ def commit_plan(plan: LoadPlan, writer: Writer) -> None:
             except Exception:
                 _record_load_failure(writer, plan, stage)
                 raise
-    writer.insert(RUNS_TABLE, [plan.run])
+    try:
+        writer.insert(RUNS_TABLE, [plan.run])
+    except Exception as exc:
+        # The run row is the last write of an attempt: report the stage by name,
+        # quote no response text, and do not try a second insert.
+        raise LoadError("load failed at run-row") from exc
 
 
 class PostgrestWriter:
