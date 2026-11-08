@@ -182,3 +182,29 @@ def test_exception_message_never_reaches_state_or_output(monkeypatch, capsys):
     assert states, "fetch_day must create a state"
     assert all("SECRET123" not in (state.error or "") for state in states)
     assert states[-1].error == "ReadTimeout"
+
+
+def test_process_wide_request_counter_counts_only_sent_requests(monkeypatch):
+    nepse_client.reset_request_count()
+    _install(monkeypatch, [(200, {"content": [_row("NABIL")]})])
+    before = nepse_client.total_requests()
+
+    nepse_client.fetch_day("2026-11-06")
+
+    assert nepse_client.total_requests() == before + 1
+    nepse_client.reset_request_count()
+    assert nepse_client.total_requests() == 0
+
+
+def test_blocked_request_is_not_counted(monkeypatch):
+    nepse_client.reset_request_count()
+    adapter = _install(
+        monkeypatch,
+        [(200, {"content": [_row("NABIL")]})],
+        base_url="https://evil.example.com",
+    )
+
+    nepse_client.fetch_day("2026-11-06")
+
+    assert adapter.sent == []
+    assert nepse_client.total_requests() == 0

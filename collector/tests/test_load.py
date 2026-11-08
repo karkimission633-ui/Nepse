@@ -555,3 +555,90 @@ def test_load_does_not_pull_fetch_modules_into_sys_modules():
         check=True,
     )
     assert result.stdout.strip() == ""
+
+
+def write_ok(tmp_path, date: str) -> Path:
+    """A valid ok file whose rows carry their own businessDate."""
+    return write_raw(tmp_path, date, rows=make_rows(business_date=date))
+
+
+def test_dir_processes_files_in_date_order(tmp_path):
+    # written out of order on purpose
+    write_ok(tmp_path, "2026-11-06")
+    write_ok(tmp_path, "2026-11-02")
+    write_ok(tmp_path, "2026-11-04")
+    writer = FakeWriter()
+
+    code = load.run_dir(tmp_path, commit=True, writer=writer)
+
+    assert code == 0
+    trade_dates = [
+        row["trade_date"]
+        for call in writer.calls
+        if call[0] == "upsert" and call[1] == load.PRICES_TABLE
+        for row in call[3]
+    ]
+    first_seen = list(dict.fromkeys(trade_dates))
+    assert first_seen == ["2026-11-02", "2026-11-04", "2026-11-06"]
+
+
+def test_dir_stops_at_the_first_failure_and_reports_it(tmp_path, capsys):
+    write_ok(tmp_path, "2026-11-03")
+    write_raw(tmp_path, "2026-11-04", source="not-our-source")
+    write_ok(tmp_path, "2026-11-06")
+    writer = FakeWriter()
+
+    code = load.run_dir(tmp_path, commit=True, writer=writer)
+
+    assert code == 1
+    summary = json.loads(capsys.readouterr().out)
+    assert summary["files_loaded"] == 1
+    assert summary["files_failed"] == 1
+    assert summary["failed_file"] == "2026-11-04.json"
+    assert summary["last_date"] == "2026-11-04"
+    assert "2026-11-06" not in [
+        row["trade_date"]
+        for c in writer.calls
+        if c[0] == "upsert" and c[1] == load.PRICES_TABLE
+        for row in c[3]
+    ]
+
+
+def test_dir_dry_run_writes_nothing_and_counts_non_ok_files_as_skipped(tmp_path, capsys):
+    write_ok(tmp_path, "2026-11-05")
+    write_raw(tmp_path, "2026-11-06", rows=[], status="empty")
+    writer = FakeWriter()
+
+    code = load.run_dir(tmp_path, commit=False, writer=writer)
+
+    assert code == 0
+    assert writer.calls == []
+    summary = json.loads(capsys.readouterr().out)
+    assert summary["dry_run"] is True
+    assert summary["files_loaded"] == 1
+    assert summary["files_skipped"] == 1
+    assert summary["files_failed"] == 0
+
+
+def test_dir_ignores_non_dated_json_files(tmp_path, capsys):
+    write_ok(tmp_path, "2026-11-06")
+    (tmp_path / "notes.json").write_text("{}", encoding="utf-8")
+
+    assert load.run_dir(tmp_path, commit=False, writer=FakeWriter()) == 0
+    assert json.loads(capsys.readouterr().out)["files_loaded"] == 1
+
+
+def test_dir_commit_without_env_fails_before_any_write(tmp_path, capsys, monkeypatch):
+    monkeypatch.delenv("SUPABASE_URL", raising=False)
+    monkeypatch.delenv("SUPABASE_SERVICE_ROLE_KEY", raising=False)
+    write_ok(tmp_path, "2026-11-06")
+
+    assert load.main(["--dir", str(tmp_path), "--commit"]) == 1
+    assert "SUPABASE_URL" in capsys.readouterr().err
+
+
+def test_cli_requires_exactly_one_source():
+    with pytest.raises(SystemExit):
+        load.main([])
+    with pytest.raises(SystemExit):
+        load.main(["--file", "a.json", "--dir", "data"])

@@ -4,6 +4,7 @@ Load stage: read one ``data/raw/YYYY-MM-DD.json`` and write it to Supabase.
 Usage::
 
     python -m collector.load --file data/raw/YYYY-MM-DD.json [--commit]
+    python -m collector.load --dir data/raw [--commit]
 
 Default is a dry run: parse, re-validate and print what would be written,
 with **no network at all**. ``--commit`` is the only way to write, and it
@@ -388,6 +389,24 @@ def writer_from_env(env: Mapping[str, str] | None = None) -> PostgrestWriter:
     return PostgrestWriter(url, environ[SUPABASE_KEY_VAR])
 
 
+def load_file(
+    file: str | Path,
+    *,
+    commit: bool = False,
+    writer: Writer | None = None,
+    env: Mapping[str, str] | None = None,
+) -> LoadPlan:
+    """Read, check and (with ``commit``) write one raw file. Returns its plan."""
+    path = Path(file)
+    file_date, meta, rows = read_raw_file(path)
+    plan = build_plan(file_date, meta, rows)
+
+    if commit:
+        active_writer = writer if writer is not None else writer_from_env(env)
+        commit_plan(plan, active_writer)
+    return plan
+
+
 def run(
     file: str | Path,
     *,
@@ -396,30 +415,92 @@ def run(
     env: Mapping[str, str] | None = None,
 ) -> int:
     """Load one raw file. Dry run by default; returns the process exit code."""
-    path = Path(file)
-    file_date, meta, rows = read_raw_file(path)
-    plan = build_plan(file_date, meta, rows)
-
-    if not commit:
-        print(json.dumps({"dry_run": True, **plan.to_summary()}, indent=2, ensure_ascii=False))
-        return 0
-
-    active_writer = writer if writer is not None else writer_from_env(env)
-    commit_plan(plan, active_writer)
-    print(json.dumps({"committed": True, **plan.to_summary()}, indent=2, ensure_ascii=False))
+    plan = load_file(file, commit=commit, writer=writer, env=env)
+    summary = {"committed" if commit else "dry_run": True, **plan.to_summary()}
+    print(json.dumps(summary, indent=2, ensure_ascii=False))
     return 0
+
+
+def _dated_files(directory: Path) -> list[tuple[dt.date, Path]]:
+    """Every ``YYYY-MM-DD.json`` in ``directory``, oldest first."""
+    dated: list[tuple[dt.date, Path]] = []
+    for path in directory.iterdir():
+        if not path.is_file() or path.suffix != ".json":
+            continue
+        try:
+            dated.append((dt.date.fromisoformat(path.stem), path))
+        except ValueError:
+            continue
+    return sorted(dated, key=lambda item: item[0])
+
+
+def run_dir(
+    directory: str | Path,
+    *,
+    commit: bool = False,
+    writer: Writer | None = None,
+    env: Mapping[str, str] | None = None,
+) -> int:
+    """Load every dated raw file in ``directory``, oldest first.
+
+    Stops at the first ``LoadError``: the failing file is named and the counts
+    say how far it got. Dry run by default (nothing is written at all).
+    """
+    target = Path(directory)
+    if not target.is_dir():
+        raise LoadError(f"not a directory: {target}")
+
+    # Resolve credentials once, before any file is written.
+    active_writer = writer
+    if commit and active_writer is None:
+        active_writer = writer_from_env(env)
+
+    loaded = skipped = failed = 0
+    failed_file: str | None = None
+    error: str | None = None
+    last_date: str | None = None
+
+    for file_date, path in _dated_files(target):
+        last_date = file_date.isoformat()
+        try:
+            plan = load_file(path, commit=commit, writer=active_writer)
+        except LoadError as exc:
+            failed = 1
+            failed_file = path.name
+            error = str(exc)
+            break
+        if plan.writes_prices:
+            loaded += 1
+        else:
+            skipped += 1
+
+    summary = {
+        "committed" if commit else "dry_run": True,
+        "files_loaded": loaded,
+        "files_skipped": skipped,
+        "files_failed": failed,
+        "failed_file": failed_file,
+        "error": error,
+        "last_date": last_date,
+    }
+    print(json.dumps(summary, indent=2, ensure_ascii=False))
+    return 1 if failed else 0
 
 
 def main(argv: Sequence[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
         prog="python -m collector.load",
-        description="Load one raw collector file into Supabase (dry run unless --commit).",
+        description="Load raw collector files into Supabase (dry run unless --commit).",
     )
-    parser.add_argument("--file", required=True, help="path to data/raw/YYYY-MM-DD.json")
+    source = parser.add_mutually_exclusive_group(required=True)
+    source.add_argument("--file", help="path to data/raw/YYYY-MM-DD.json")
+    source.add_argument("--dir", help="directory of YYYY-MM-DD.json files, oldest first")
     parser.add_argument("--commit", action="store_true", help="write to Supabase (needs env vars)")
     args = parser.parse_args(argv)
 
     try:
+        if args.dir is not None:
+            return run_dir(args.dir, commit=args.commit)
         return run(args.file, commit=args.commit)
     except LoadError as exc:
         print(f"load failed: {exc}", file=sys.stderr)

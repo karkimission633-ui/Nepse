@@ -47,6 +47,8 @@ RETRY_BACKOFF_SECONDS = 1.2
 RETRY_STATUS_MIN = 500
 
 _last_request_started = 0.0
+# Process-wide count of requests actually sent (blocked ones never count).
+_total_requests = 0
 
 
 class BlockedHostError(Exception):
@@ -56,6 +58,17 @@ class BlockedHostError(Exception):
 def library_version() -> str:
     """Exact installed version of the pinned source library."""
     return str(getattr(nepse_data_api, "__version__", "unknown"))
+
+
+def total_requests() -> int:
+    """How many HTTP requests this process has actually sent so far."""
+    return _total_requests
+
+
+def reset_request_count() -> None:
+    """Zero the process-wide request counter (CLI start-up and tests)."""
+    global _total_requests
+    _total_requests = 0
 
 
 @dataclass
@@ -111,6 +124,8 @@ def _instrumented_requests(state: _FetchState) -> Iterator[_FetchState]:
         # Decision 11: no automatic redirects to another host.
         kwargs["allow_redirects"] = False
         state.request_count += 1
+        global _total_requests
+        _total_requests += 1
         try:
             response = original(session, method, url, **kwargs)
         except requests.RequestException as exc:

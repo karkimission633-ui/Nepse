@@ -62,8 +62,13 @@ def run(
     dry_run: bool = False,
     previous_count: int | None = None,
     raw_dir: Path | None = None,
+    quiet: bool = False,
 ) -> int:
-    """Fetch, validate and (unless ``dry_run``) write one day. Returns the exit code."""
+    """Fetch, validate and (unless ``dry_run``) write one day. Returns the exit code.
+
+    ``quiet`` suppresses the per-day stdout output; the backfill walker sets it
+    and prints one summary instead.
+    """
     requested = date if isinstance(date, dt.date) else dt.date.fromisoformat(str(date))
     rows, http_status, version = fetch_day(requested)
     result = validate_day(
@@ -87,9 +92,11 @@ def run(
         target_dir.mkdir(parents=True, exist_ok=True)
         path = target_dir / f"{requested.isoformat()}.json"
         path.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
-        print(f"wrote {path}")
+        if not quiet:
+            print(f"wrote {path}")
 
-    print(json.dumps(meta, indent=2, sort_keys=False))
+    if not quiet:
+        print(json.dumps(meta, indent=2, sort_keys=False))
     return EXIT_BY_STATUS[result.status]
 
 

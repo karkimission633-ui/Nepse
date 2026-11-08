@@ -106,3 +106,13 @@ def test_main_parses_arguments_and_uses_exit_code(monkeypatch, tmp_path):
 
     assert fetch.main(["--date", "2026-11-06"]) == 0
     assert (tmp_path / "2026-11-06.json").exists()
+
+
+def test_quiet_suppresses_per_day_output(monkeypatch, tmp_path, capsys):
+    _patch_fetch_day(monkeypatch, _valid_rows(), 200)
+
+    code = fetch.run("2026-11-06", raw_dir=tmp_path, quiet=True)
+
+    assert code == 0
+    assert capsys.readouterr().out == ""
+    assert (tmp_path / "2026-11-06.json").exists()
