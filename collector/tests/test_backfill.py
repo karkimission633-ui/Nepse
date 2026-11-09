@@ -13,16 +13,25 @@ from collector import backfill
 class FakeFetch:
     """Stands in for ``collector.fetch.run`` and counts its own requests."""
 
-    def __init__(self, codes: dict[str, int] | None = None, default: int = 0, per_call: int = 3):
+    def __init__(
+        self,
+        codes: dict[str, int] | None = None,
+        default: int = 0,
+        per_call: int = 3,
+        rejected: dict[str, list[dict]] | None = None,
+    ):
         self.codes = codes or {}
         self.default = default
         self.per_call = per_call
+        self.rejected = rejected or {}
         self.requests = 0
         self.calls: list[tuple[dt.date, bool]] = []
 
-    def __call__(self, date, *, dry_run=False, raw_dir=None, quiet=False):
+    def __call__(self, date, *, dry_run=False, raw_dir=None, quiet=False, on_meta=None):
         self.calls.append((date, dry_run))
         self.requests += self.per_call
+        if on_meta is not None:
+            on_meta({"rejected": self.rejected.get(date.isoformat(), [])})
         return self.codes.get(date.isoformat(), self.default)
 
     @property
@@ -147,6 +156,58 @@ def test_dry_run_writes_nothing(tmp_path):
 
     assert all(dry_run is True for _, dry_run in fake.calls)
     assert list(tmp_path.iterdir()) == []
+
+
+def test_ok_day_lists_its_tolerated_rejected_symbols(tmp_path):
+    fake = FakeFetch(
+        codes={"2026-11-06": 0},
+        default=2,
+        rejected={"2026-11-06": [{"symbol": "DEB001", "reasons": ["high 500 / low 500"]}]},
+    )
+
+    result = backfill.walk(
+        1, end=dt.date(2026, 11, 6), dry_run=True, raw_dir=tmp_path,
+        fetch_one=fake, request_counter=fake.counter,
+    )
+
+    assert result.rejected_symbols == {"2026-11-06": ["DEB001"]}
+    assert result.to_summary()["rejected_symbols"] == {"2026-11-06": ["DEB001"]}
+
+
+def test_summary_prints_rejected_symbols(monkeypatch, capsys):
+    captured = backfill.WalkResult(fetched_ok=["2026-11-06"])
+    captured.rejected_symbols = {"2026-11-06": ["DEB001"]}
+    monkeypatch.setattr(backfill, "walk", lambda *args, **kwargs: captured)
+
+    assert backfill.run(1) == 0
+    assert "DEB001" in capsys.readouterr().out
+
+
+def test_skipped_ok_file_reports_its_rejected_symbols(tmp_path):
+    raw_dir = tmp_path
+    raw_dir.mkdir(parents=True, exist_ok=True)
+    (raw_dir / "2026-11-05.json").write_text(
+        json.dumps(
+            {
+                "meta": {
+                    "status": "ok",
+                    "requested_date": "2026-11-05",
+                    "rejected": [{"symbol": "DEB002", "reasons": ["high 500 / low 500"]}],
+                },
+                "rows": [],
+            }
+        ),
+        encoding="utf-8",
+    )
+    fake = FakeFetch()
+
+    result = backfill.walk(
+        1, end=dt.date(2026, 11, 5), raw_dir=raw_dir, fetch_one=fake,
+        request_counter=fake.counter,
+    )
+
+    assert result.skipped == ["2026-11-05"]
+    assert result.rejected_symbols == {"2026-11-05": ["DEB002"]}
 
 
 def test_refuses_more_than_sixty_days():

@@ -19,7 +19,7 @@ import datetime as dt
 import json
 import sys
 from pathlib import Path
-from typing import Any, Sequence
+from typing import Any, Callable, Sequence
 
 from .nepse_client import SOURCE_NAME, fetch_day, library_version
 from .validate import STATUS_EMPTY, STATUS_ERROR, STATUS_OK, STATUS_SUSPECT, validate_day
@@ -53,6 +53,11 @@ def build_meta(
         "status": result.status,
         "per_rule_counts": dict(result.per_rule_counts),
         "rejected_count": len(result.rejected_rows),
+        # symbol and reasons only: enough for a human to spot a normal equity.
+        "rejected": [
+            {"symbol": row.symbol, "reasons": list(row.reasons)}
+            for row in result.rejected_rows
+        ],
     }
 
 
@@ -63,11 +68,13 @@ def run(
     previous_count: int | None = None,
     raw_dir: Path | None = None,
     quiet: bool = False,
+    on_meta: Callable[[dict[str, Any]], None] | None = None,
 ) -> int:
     """Fetch, validate and (unless ``dry_run``) write one day. Returns the exit code.
 
     ``quiet`` suppresses the per-day stdout output; the backfill walker sets it
-    and prints one summary instead.
+    and prints one summary instead. ``on_meta`` receives the built meta block
+    even in a dry run, so the walker can report tolerated rejected symbols.
     """
     requested = date if isinstance(date, dt.date) else dt.date.fromisoformat(str(date))
     rows, http_status, version = fetch_day(requested)
@@ -86,6 +93,9 @@ def run(
         result=result,
     )
     payload: dict[str, Any] = {"meta": meta, "rows": list(rows)}
+
+    if on_meta is not None:
+        on_meta(meta)
 
     if not dry_run:
         target_dir = raw_dir if raw_dir is not None else DEFAULT_RAW_DIR

@@ -48,6 +48,7 @@ def test_good_day_is_ok():
     assert result.status == STATUS_OK
     assert result.row_count == 250
     assert result.rejected_rows == ()
+    assert len(result.accepted_rows) == 250
     assert not any(result.per_rule_counts.values())
 
 
@@ -104,20 +105,100 @@ def test_zero_price_is_suspect():
     assert result.per_rule_counts[RULE_OHLC] == 1
 
 
-def test_high_below_low_is_suspect():
+def test_high_below_low_is_suspect_when_it_exceeds_the_tolerance():
     rows = good_day()
-    rows[5] = make_row("SYM005", highPrice=480.0, lowPrice=495.0)
+    for index in range(5, 15):  # 10 of 250 = 4%, above the 3% tolerance
+        rows[index] = make_row(f"SYM{index:03d}", highPrice=480.0, lowPrice=495.0)
     result = validate_day(rows, TRADE_DATE, 200)
     assert result.status == STATUS_SUSPECT
+    assert result.per_rule_counts[RULE_HIGH_LOW] == 10
+    assert result.accepted_rows == ()
+
+
+def test_high_below_close_is_suspect_when_it_exceeds_the_tolerance():
+    rows = good_day()
+    for index in range(5, 15):  # 10 of 250 = 4%
+        rows[index] = make_row(f"SYM{index:03d}", highPrice=499.0, closePrice=504.0)
+    result = validate_day(rows, TRADE_DATE, 200)
+    assert result.status == STATUS_SUSPECT
+    assert result.per_rule_counts[RULE_HIGH_LOW] == 10
+    assert result.accepted_rows == ()
+
+
+def _debenture_row(symbol: str) -> dict:
+    """open = high = low = previous close, a different close, tiny volume."""
+    return make_row(
+        symbol,
+        openPrice=500.0,
+        highPrice=500.0,
+        lowPrice=500.0,
+        closePrice=495.0,
+        previousDayClosePrice=500.0,
+        totalTradedQuantity=5,
+    )
+
+
+def test_one_high_low_row_of_350_is_tolerated_and_excluded():
+    rows = good_day(350)
+    rows[42] = _debenture_row("DEB042")
+
+    result = validate_day(rows, TRADE_DATE, 200)
+
+    assert result.status == STATUS_OK
+    assert [r.symbol for r in result.rejected_rows] == ["DEB042"]
+    assert result.row_count == 350
+    assert len(result.accepted_rows) == 349
+    assert "DEB042" not in [row["symbol"] for row in result.accepted_rows]
     assert result.per_rule_counts[RULE_HIGH_LOW] == 1
 
 
-def test_high_below_close_is_suspect():
-    rows = good_day()
-    rows[5] = make_row("SYM005", highPrice=499.0, closePrice=504.0)
+def test_exactly_three_percent_is_tolerated():
+    rows = good_day(300)
+    for index in range(9):  # 9 / 300 = exactly 3%
+        rows[index] = _debenture_row(f"DEB{index}")
+
     result = validate_day(rows, TRADE_DATE, 200)
+
+    assert result.status == STATUS_OK
+    assert len(result.rejected_rows) == 9
+    assert len(result.accepted_rows) == 291
+
+
+def test_just_above_three_percent_is_suspect():
+    rows = good_day(300)
+    for index in range(10):  # 10 / 300 = 3.33%
+        rows[index] = _debenture_row(f"DEB{index}")
+
+    result = validate_day(rows, TRADE_DATE, 200)
+
     assert result.status == STATUS_SUSPECT
+    assert len(result.rejected_rows) == 10
+    assert result.accepted_rows == ()
+
+
+def test_high_low_plus_another_rule_is_suspect_and_nothing_loadable():
+    rows = good_day(350)
+    rows[1] = _debenture_row("DEB001")
+    rows[2] = make_row("SYM002", closePrice=None)  # ohlc_present_positive
+
+    result = validate_day(rows, TRADE_DATE, 200)
+
+    assert result.status == STATUS_SUSPECT
+    assert result.accepted_rows == ()
     assert result.per_rule_counts[RULE_HIGH_LOW] == 1
+    assert result.per_rule_counts[RULE_OHLC] == 1
+
+
+def test_row_count_rules_use_the_total_row_count():
+    rows = good_day(150)  # below min_rows=200, so the day is suspect anyway
+    for index in range(3):  # 2% of the total, inside the row tolerance
+        rows[index] = _debenture_row(f"DEB{index}")
+
+    result = validate_day(rows, TRADE_DATE, 200)
+
+    assert result.status == STATUS_SUSPECT
+    assert result.per_rule_counts[RULE_MIN_ROWS] == 1
+    assert result.accepted_rows == ()
 
 
 def test_negative_volume_is_suspect():

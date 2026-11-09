@@ -170,6 +170,66 @@ def test_ok_file_builds_expected_instrument_and_price_payloads(tmp_path):
     assert plan.run["error"] is None
 
 
+def debenture_row(row: dict) -> dict:
+    """Make one row fail high_low_bounds only (open = high = low, other close)."""
+    row.update(
+        {
+            "openPrice": 500.0,
+            "highPrice": 500.0,
+            "lowPrice": 500.0,
+            "closePrice": 495.0,
+            "previousDayClosePrice": 500.0,
+            "totalTradedQuantity": 5,
+        }
+    )
+    return row
+
+
+def test_load_builds_payloads_from_accepted_rows_only(tmp_path):
+    rows = make_rows(350)
+    rows[7] = debenture_row(rows[7])  # SYM007
+    path = write_raw(tmp_path, "2026-11-06", rows=rows)
+    writer = FakeWriter()
+
+    assert load.run(path, commit=True, writer=writer) == 0
+
+    prices = writer.payloads("upsert", load.PRICES_TABLE)
+    instruments = writer.payloads("upsert", load.INSTRUMENTS_TABLE)
+    assert len(prices) == 349
+    assert "SYM007" not in [row["symbol"] for row in prices]
+    assert "SYM007" not in [row["symbol"] for row in instruments]
+
+    run_row = writer.payloads("insert", load.RUNS_TABLE)[0]
+    assert run_row["status"] == "ok"
+    assert run_row["row_count"] == 350  # total rows, not accepted rows
+    assert run_row["rows_rejected"] == 1
+
+
+def test_dry_run_summary_shows_accepted_and_rejected(tmp_path, capsys):
+    rows = make_rows(350)
+    rows[7] = debenture_row(rows[7])
+    path = write_raw(tmp_path, "2026-11-06", rows=rows)
+
+    assert load.main(["--file", str(path)]) == 0
+
+    out = json.loads(capsys.readouterr().out)
+    assert out["row_count"] == 350
+    assert out["accepted_rows"] == 349
+    assert out["rejected_rows"] == 1
+    assert out["rejected_symbols"] == ["SYM007"]
+
+
+def test_stale_suspect_status_is_still_refused(tmp_path):
+    # A file written before the tolerance rule says "suspect" although the
+    # current rules accept the day; the loader must not load it silently.
+    rows = make_rows(350)
+    rows[7] = debenture_row(rows[7])
+    path = write_raw(tmp_path, "2026-11-06", rows=rows, status="suspect")
+
+    with pytest.raises(load.LoadError, match="disagrees with re-validation"):
+        load.run(path, commit=True, writer=FakeWriter())
+
+
 def test_missing_turnover_and_trades_fields_become_null_not_guessed(tmp_path):
     rows = make_rows()
     for row in rows:
@@ -618,6 +678,17 @@ def test_dir_dry_run_writes_nothing_and_counts_non_ok_files_as_skipped(tmp_path,
     assert summary["files_loaded"] == 1
     assert summary["files_skipped"] == 1
     assert summary["files_failed"] == 0
+
+
+def test_dir_dry_run_lists_tolerated_rejected_symbols(tmp_path, capsys):
+    rows = make_rows(350)
+    rows[7] = debenture_row(rows[7])
+    write_raw(tmp_path, "2026-11-06", rows=rows)
+
+    assert load.run_dir(tmp_path, commit=False, writer=FakeWriter()) == 0
+
+    summary = json.loads(capsys.readouterr().out)
+    assert summary["rejected_symbols"] == {"2026-11-06": ["SYM007"]}
 
 
 def test_dir_ignores_non_dated_json_files(tmp_path, capsys):

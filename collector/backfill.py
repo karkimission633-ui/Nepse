@@ -29,7 +29,7 @@ import json
 import sys
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Callable, Sequence
+from typing import Any, Callable, Mapping, Sequence
 
 from . import nepse_client
 from .calendar import is_expected_session
@@ -57,6 +57,7 @@ class WalkResult:
     suspect: list[str] = field(default_factory=list)
     error: list[str] = field(default_factory=list)
     skipped: list[str] = field(default_factory=list)
+    rejected_symbols: dict[str, list[str]] = field(default_factory=dict)
     stop_reason: str = ""
     stop_date: str | None = None
     requests: int = 0
@@ -79,6 +80,9 @@ class WalkResult:
             "earliest_ok_date": self.earliest_ok,
             "latest_ok_date": self.latest_ok,
             "suspect_dates": list(self.suspect),
+            # Tolerated rejections, per ok day: a human must be able to see
+            # whether a normal equity ever appears here.
+            "rejected_symbols": self.rejected_symbols,
             "stop_reason": self.stop_reason,
             "stop_date": self.stop_date,
             "http_requests": self.requests,
@@ -111,8 +115,8 @@ def previous_weekday(day: dt.date) -> dt.date:
     return day
 
 
-def _existing_status(path: Path) -> str | None:
-    """``meta.status`` of a raw file, or None when it is missing/unreadable."""
+def _existing_meta(path: Path) -> dict[str, Any] | None:
+    """``meta`` of a raw file, or None when it is missing/unreadable."""
     if not path.is_file():
         return None
     try:
@@ -120,7 +124,21 @@ def _existing_status(path: Path) -> str | None:
     except (OSError, json.JSONDecodeError):
         return None
     meta = payload.get("meta") if isinstance(payload, dict) else None
-    return meta.get("status") if isinstance(meta, dict) else None
+    return dict(meta) if isinstance(meta, Mapping) else None
+
+
+def _rejected_symbols(meta: Mapping[str, Any] | None) -> list[str]:
+    """Symbols in ``meta.rejected`` (empty when the field is absent)."""
+    if not isinstance(meta, Mapping):
+        return []
+    entries = meta.get("rejected")
+    if not isinstance(entries, list):
+        return []
+    return [
+        str(entry["symbol"])
+        for entry in entries
+        if isinstance(entry, Mapping) and entry.get("symbol") is not None
+    ]
 
 
 def walk(
@@ -155,16 +173,26 @@ def walk(
         iso = day.isoformat()
         attempted += 1
 
-        if _existing_status(target_dir / f"{iso}.json") == STATUS_OK:
+        existing = _existing_meta(target_dir / f"{iso}.json")
+        if existing is not None and existing.get("status") == STATUS_OK:
             result.skipped.append(iso)
+            result.rejected_symbols[iso] = _rejected_symbols(existing)
             # A resume hit is neither a success nor a failure for the stop rules.
             consecutive_errors = 0
             consecutive_empty = 0
         else:
-            code = fetch_one(day, dry_run=dry_run, raw_dir=target_dir, quiet=True)
+            captured: dict[str, Any] = {}
+            code = fetch_one(
+                day,
+                dry_run=dry_run,
+                raw_dir=target_dir,
+                quiet=True,
+                on_meta=captured.update,
+            )
             status = STATUS_BY_EXIT_CODE.get(code, STATUS_ERROR)
             if status == STATUS_OK:
                 result.fetched_ok.append(iso)
+                result.rejected_symbols[iso] = _rejected_symbols(captured)
                 consecutive_errors = 0
                 consecutive_empty = 0
             elif status == STATUS_EMPTY:

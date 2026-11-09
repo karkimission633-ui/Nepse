@@ -280,3 +280,19 @@ Request accounting: **+15** (58 → 73). No bulk download; output went to stdout
 - The historical Sun–Thu → Mon–Fri schedule change before 2026 (only the current Mon–Fri behaviour is observed).
 - Whether TLS verification can be re-enabled against `www.nepalstock.com.np` (unchanged).
 - Volume for every other symbol/date pair not fetched here; only 3 symbols × 5 sessions were read.
+
+## 9. 2026-11-08 backfill load observation — tolerated high_low_bounds rows (hypothesis, NOT VERIFIED)
+
+A real backfill (10 weekdays) produced **8 "suspect" days**, each suspect only because **1 to 6 rows (about 0.3% to 1.7% of the day)** failed `high_low_bounds`. In every one of those rows:
+
+- `openPrice = highPrice = lowPrice = previousDayClosePrice`,
+- `closePrice` was a different value,
+- `totalTradedQuantity` was tiny (**2 to 10**).
+
+The rest of each day was clean (every other rule passed, row counts normal).
+
+**Hypothesis:** this is a normal reporting quirk for thinly traded debenture-like securities (a last-traded close recorded against a flat open/high/low). **NOT VERIFIED**: no public page was checked for these symbols, and the payload carries no instrument type, so "debenture" is an inference from the price pattern and volume only. It is also unknown whether a normal equity can ever show this pattern.
+
+**Current handling (2026-11-08):** `validate_day` tolerates `high_low_bounds` **only when it is the only rule that fired** and the rejected rows are **at most 3% of the day's total rows** (exactly 3% is allowed). The day is then `ok`, those rows are excluded from the load, and they are listed in `meta.rejected` and printed by the fetch, backfill, load dry-run and revalidate output so a human can check that no normal equity appears. Any other failing rule, or more than 3%, keeps the day `suspect` and nothing from it is loadable.
+
+**Open questions:** are these securities debentures or preference shares; is the recorded close a real last-traded price; does the same pattern appear in ordinary equities on other dates. Resolving them needs instrument-type data from a reviewed source — do not hard-code symbols or types.

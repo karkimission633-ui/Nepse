@@ -12,6 +12,7 @@ from __future__ import annotations
 import datetime as _dt
 from dataclasses import dataclass, field
 from decimal import Decimal, InvalidOperation
+from fractions import Fraction
 from typing import Any, Iterable, Mapping, Sequence
 
 STATUS_OK = "ok"
@@ -29,6 +30,10 @@ RULE_MIN_ROWS = "row_count_min"
 RULE_ROW_DROP = "row_count_drop"
 
 DROP_TOLERANCE = 0.85
+# A day may still be "ok" when high_low_bounds is the ONLY rule that fired and
+# at most this share of the rows failed it. Exactly 3% is allowed.
+MAX_REJECTED_FRACTION = 0.03
+_TOLERATED_FRACTION = Fraction(str(MAX_REJECTED_FRACTION))
 
 
 @dataclass(frozen=True)
@@ -49,6 +54,7 @@ class ValidationResult:
     row_count: int = 0
     rejected_rows: tuple[RejectedRow, ...] = ()
     per_rule_counts: Mapping[str, int] = field(default_factory=dict)
+    accepted_rows: tuple[Mapping[str, Any], ...] = ()
 
     @property
     def ok(self) -> bool:
@@ -95,6 +101,28 @@ def _normalise_requested_date(requested_date: Any) -> _dt.date:
     return parsed
 
 
+def _tolerated_high_low_failure(
+    rule_counts: Mapping[str, int], rejected_count: int, row_count: int
+) -> bool:
+    """True when high_low_bounds is the only failure and its share is tolerable."""
+    if rejected_count == 0 or row_count == 0:
+        return False
+    if rule_counts[RULE_HIGH_LOW] != rejected_count:
+        return False
+    for rule in (
+        RULE_BUSINESS_DATE,
+        RULE_OHLC,
+        RULE_VOLUME,
+        RULE_DUPLICATE,
+        RULE_MIN_ROWS,
+        RULE_ROW_DROP,
+    ):
+        if rule_counts[rule]:
+            return False
+    # Exact comparison: exactly MAX_REJECTED_FRACTION is allowed, above is not.
+    return Fraction(rejected_count, row_count) <= _TOLERATED_FRACTION
+
+
 def validate_day(
     rows: Sequence[Mapping[str, Any]] | Iterable[Mapping[str, Any]],
     requested_date: _dt.date | str,
@@ -108,9 +136,14 @@ def validate_day(
       error    — the HTTP status was anything other than 200 (3xx included) or
                  missing; retry/mark a gap.
       empty    — HTTP 200 and zero rows. This is NOT proof of a holiday.
-      suspect  — rows were present but at least one row-level or day-level
-                 rule failed; do not mark the day collected.
-      ok       — every rule passed.
+      suspect  — at least one rule failed, other than a small share of
+                 high_low_bounds-only rows; nothing is loadable.
+      ok       — every rule passed, or the only failure was high_low_bounds on
+                 at most ``MAX_REJECTED_FRACTION`` of the total rows. Those rows
+                 are in ``rejected_rows`` and excluded from ``accepted_rows``.
+
+    ``row_count`` is always the TOTAL row count, so the row-count rules and the
+    tolerance share are both measured against the whole day.
     """
     requested = _normalise_requested_date(requested_date)
     rows = list(rows)
@@ -139,9 +172,10 @@ def validate_day(
         )
 
     rejected: list[RejectedRow] = []
+    rejected_indexes: set[int] = set()
     seen_symbols: set[str] = set()
 
-    for row in rows:
+    for index, row in enumerate(rows):
         reasons: list[str] = []
         symbol = row.get("symbol")
         symbol_key = str(symbol) if symbol is not None else None
@@ -176,6 +210,7 @@ def validate_day(
 
         if reasons:
             rejected.append(RejectedRow(symbol=symbol_key, reasons=tuple(reasons)))
+            rejected_indexes.add(index)
 
     # Per-rule counts: how many rows broke each row-level rule.
     for item in rejected:
@@ -196,12 +231,20 @@ def validate_day(
     if previous_row_count is not None and row_count < DROP_TOLERANCE * previous_row_count:
         rule_counts[RULE_ROW_DROP] = 1
 
-    any_rule_failed = any(rule_counts.values())
+    rejected_count = len(rejected)
+    tolerated = _tolerated_high_low_failure(rule_counts, rejected_count, row_count)
+    status = STATUS_OK if (not any(rule_counts.values()) or tolerated) else STATUS_SUSPECT
+    accepted: tuple[Mapping[str, Any], ...] = ()
+    if status == STATUS_OK:
+        accepted = tuple(
+            row for index, row in enumerate(rows) if index not in rejected_indexes
+        )
     return ValidationResult(
-        status=STATUS_SUSPECT if any_rule_failed else STATUS_OK,
+        status=status,
         requested_date=requested,
         http_status=http_status,
         row_count=row_count,
         rejected_rows=tuple(rejected),
         per_rule_counts=rule_counts,
+        accepted_rows=accepted,
     )

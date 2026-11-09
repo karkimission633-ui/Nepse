@@ -75,6 +75,7 @@ class LoadPlan:
     instruments: tuple[dict[str, Any], ...] = ()
     prices: tuple[dict[str, Any], ...] = ()
     run: dict[str, Any] = field(default_factory=dict)
+    rejected_symbols: tuple[str | None, ...] = ()
 
     @property
     def writes_prices(self) -> bool:
@@ -86,7 +87,10 @@ class LoadPlan:
             "status": self.status,
             "http_status": self.http_status,
             "row_count": self.row_count,
-            "rows_rejected": self.rows_rejected,
+            "accepted_rows": len(self.prices),
+            "rejected_rows": self.rows_rejected,
+            # Every tolerated rejection is named so a human can spot an equity.
+            "rejected_symbols": list(self.rejected_symbols),
             "writes_price_rows": self.writes_prices,
             "instruments": len(self.instruments),
             "daily_prices": len(self.prices),
@@ -226,14 +230,16 @@ def build_plan(
             row_count=result.row_count,
             rows_rejected=len(result.rejected_rows),
             run=run,
+            rejected_symbols=tuple(r.symbol for r in result.rejected_rows),
         )
 
-    rejected_symbols = {r.symbol for r in result.rejected_rows}
     instruments: dict[str, dict[str, Any]] = {}
     prices: list[dict[str, Any]] = []
-    for row in rows:
+    # Only rows that passed every rule are written; tolerated high_low_bounds
+    # rows are already excluded by the validator.
+    for row in result.accepted_rows:
         symbol = row.get("symbol")
-        if symbol is None or symbol in rejected_symbols:
+        if symbol is None:
             continue
         symbol = str(symbol)
         instruments.setdefault(
@@ -268,6 +274,7 @@ def build_plan(
         instruments=tuple(instruments.values()),
         prices=tuple(prices),
         run=run,
+        rejected_symbols=tuple(r.symbol for r in result.rejected_rows),
     )
 
 
@@ -459,6 +466,7 @@ def run_dir(
     failed_file: str | None = None
     error: str | None = None
     last_date: str | None = None
+    rejected: dict[str, list[str]] = {}
 
     for file_date, path in _dated_files(target):
         last_date = file_date.isoformat()
@@ -469,6 +477,8 @@ def run_dir(
             failed_file = path.name
             error = str(exc)
             break
+        if plan.rejected_symbols:
+            rejected[plan.trade_date] = [s for s in plan.rejected_symbols if s is not None]
         if plan.writes_prices:
             loaded += 1
         else:
@@ -482,6 +492,7 @@ def run_dir(
         "failed_file": failed_file,
         "error": error,
         "last_date": last_date,
+        "rejected_symbols": rejected,
     }
     print(json.dumps(summary, indent=2, ensure_ascii=False))
     return 1 if failed else 0

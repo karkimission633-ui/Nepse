@@ -116,3 +116,31 @@ def test_quiet_suppresses_per_day_output(monkeypatch, tmp_path, capsys):
     assert code == 0
     assert capsys.readouterr().out == ""
     assert (tmp_path / "2026-11-06.json").exists()
+
+
+def test_tolerated_high_low_row_keeps_all_rows_and_lists_it(monkeypatch, tmp_path, capsys):
+    rows = _valid_rows(350)
+    rows[7].update(
+        {
+            "openPrice": 500.0,
+            "highPrice": 500.0,
+            "lowPrice": 500.0,
+            "closePrice": 495.0,
+            "totalTradedQuantity": 5,
+        }
+    )
+    _patch_fetch_day(monkeypatch, rows, 200)
+
+    code = fetch.run("2026-11-06", raw_dir=tmp_path)
+
+    assert code == 0
+    written = json.loads((tmp_path / "2026-11-06.json").read_text(encoding="utf-8"))
+    meta = written["meta"]
+    assert written["rows"] == rows, "the JSON keeps every row"
+    assert meta["status"] == "ok"
+    assert meta["rejected_count"] == 1
+    assert len(meta["rejected"]) == 1
+    assert set(meta["rejected"][0]) == {"symbol", "reasons"}
+    assert meta["rejected"][0]["symbol"] == "SYM007"
+    assert any(reason.startswith("high ") for reason in meta["rejected"][0]["reasons"])
+    assert "SYM007" in capsys.readouterr().out
